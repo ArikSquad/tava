@@ -10,6 +10,7 @@ import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -37,7 +38,7 @@ public interface JdbcProfile {
          * @param parameters values in placeholder order
          */
         public MutationExpression {
-            parameters = List.copyOf(parameters);
+            parameters = Collections.unmodifiableList(new ArrayList<>(parameters));
         }
     }
 
@@ -59,7 +60,7 @@ public interface JdbcProfile {
          * @param distinguishesInsertVsUpdate whether update counts distinguish insert from update
          */
         public StatementTemplate {
-            parameters = List.copyOf(parameters);
+            parameters = Collections.unmodifiableList(new ArrayList<>(parameters));
         }
     }
 

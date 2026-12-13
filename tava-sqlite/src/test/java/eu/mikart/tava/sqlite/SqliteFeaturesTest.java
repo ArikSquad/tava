@@ -7,6 +7,7 @@ import eu.mikart.tava.TavaException;
 import eu.mikart.tava.data.EntityRecord;
 import eu.mikart.tava.data.Identity;
 import eu.mikart.tava.data.MutationResult;
+import eu.mikart.tava.jdbc.JdbcProfile;
 import eu.mikart.tava.query.FieldRef;
 import eu.mikart.tava.query.Mutation;
 import eu.mikart.tava.query.Predicate;
@@ -16,14 +17,17 @@ import eu.mikart.tava.query.TypedQuery;
 import eu.mikart.tava.schema.Schema;
 import eu.mikart.tava.sqlite.SqliteTestModels.Player;
 import eu.mikart.tava.sqlite.SqliteTestModels.PlayerSummary;
+import eu.mikart.tava.sqlite.SqliteTestModels.PrimitiveVote;
 import eu.mikart.tava.sqlite.SqliteTestModels.Vote;
 import eu.mikart.tava.sqlite.SqliteTestModels.VoteStats;
+import eu.mikart.tava.sqlite.SqliteTestModels.VoteTotal;
 import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -309,6 +313,70 @@ class SqliteFeaturesTest {
                             .findById(Identity.of("id", "p5"))
                             .orElseThrow()
                             .get("bio"));
+        }
+    }
+
+    @Test
+    void primitiveGeneratedIdentityBatchInsertAndNullableUpsert() {
+        var template = new JdbcProfile.StatementTemplate("SELECT ?", Arrays.asList((Object) null), false);
+        assertEquals(1, template.parameters().size());
+        assertNull(template.parameters().getFirst());
+        assertThrows(
+                UnsupportedOperationException.class, () -> template.parameters().add("x"));
+
+        var expr = new JdbcProfile.MutationExpression("COALESCE(x, ?)", Arrays.asList((Object) null));
+        assertEquals(1, expr.parameters().size());
+        assertNull(expr.parameters().getFirst());
+        assertThrows(
+                UnsupportedOperationException.class, () -> expr.parameters().add("x"));
+
+        try (Tava tava = Tava.open(Sqlite.memory("primitive-id-and-null-upsert"))) {
+            tava.plan(Schema.of(PrimitiveVote.class, VoteTotal.class)).apply();
+
+            var primitiveVotes = tava.entityHandle(PrimitiveVote.class);
+            List<PrimitiveVote> inserted =
+                    primitiveVotes.insert(List.of(new PrimitiveVote(0L, "Ada", 1), new PrimitiveVote(0L, "Grace", 2)));
+            assertEquals(
+                    List.of(1L, 2L), inserted.stream().map(PrimitiveVote::id).toList());
+
+            PrimitiveVote single = primitiveVotes.insert(new PrimitiveVote(0L, "Linus", 3));
+            assertEquals(3L, single.id());
+
+            long returnedKey =
+                    primitiveVotes.insertReturningKey(new PrimitiveVote(0L, "Margaret", 4), "id", Long.class);
+            assertEquals(4L, returnedKey);
+
+            List<PrimitiveVote> explicit = primitiveVotes.insert(
+                    List.of(new PrimitiveVote(100L, "Ken", 5), new PrimitiveVote(101L, "Dennis", 6)));
+            assertEquals(
+                    List.of(100L, 101L),
+                    explicit.stream().map(PrimitiveVote::id).toList());
+
+            var totals = tava.entityHandle(VoteTotal.class);
+            MutationResult firstInsert = totals.upsert(new VoteTotal("p1", 1, null));
+            assertEquals(1L, firstInsert.changedRows());
+            VoteTotal loaded = totals.findById("p1").orElseThrow();
+            assertEquals(1, loaded.total());
+            assertNull(loaded.lastDay());
+
+            MutationResult conflictUpdateWithNull = totals.upsert(new VoteTotal("p1", 2, null));
+            assertEquals(1L, conflictUpdateWithNull.changedRows());
+            assertEquals(2, totals.findById("p1").orElseThrow().total());
+            assertNull(totals.findById("p1").orElseThrow().lastDay());
+
+            List<MutationResult> batchUpsertWithNull =
+                    totals.upsert(List.of(new VoteTotal("p1", 3, 10), new VoteTotal("p3", 1, null)));
+            assertEquals(2, batchUpsertWithNull.size());
+            assertEquals(10, totals.findById("p1").orElseThrow().lastDay());
+            assertNull(totals.findById("p3").orElseThrow().lastDay());
+
+            Optional<VoteTotal> returning = totals.upsertReturning(
+                    Identity.of("playerId", "p2"),
+                    new VoteTotal("p2", 5, null),
+                    Mutation.builder().set("total", 6).set("lastDay", null).build(),
+                    null,
+                    VoteTotal.class);
+            assertEquals(new VoteTotal("p2", 5, null), returning.orElseThrow());
         }
     }
 

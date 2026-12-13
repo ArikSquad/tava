@@ -85,9 +85,13 @@ final class RecordMapper<T extends Record> {
         try {
             for (final Component component : metadata.components) {
                 Object fieldValue = component.accessor.invoke(value);
-                if (fieldValue == null && component.generated != null) {
-                    if (component.generated.value() == GeneratedValue.UUID) fieldValue = UUID.randomUUID();
-                    else continue;
+                if (component.generated != null) {
+                    if (fieldValue == null) {
+                        if (component.generated.value() == GeneratedValue.UUID) fieldValue = UUID.randomUUID();
+                        else continue;
+                    } else if (isUnsetPrimitiveIdentity(component, fieldValue)) {
+                        continue;
+                    }
                 }
                 values.put(component.name, encode(component, fieldValue));
             }
@@ -95,6 +99,16 @@ final class RecordMapper<T extends Record> {
         } catch (ReflectiveOperationException failure) {
             throw new TavaException.Data("Cannot read record " + type.getName(), failure);
         }
+    }
+
+    private static boolean isUnsetPrimitiveIdentity(final Component component, final Object fieldValue) {
+        return component.generated.value() == GeneratedValue.IDENTITY
+                && component.type.isPrimitive()
+                && (component.type == long.class
+                        || component.type == int.class
+                        || component.type == short.class
+                        || component.type == byte.class)
+                && ((Number) fieldValue).longValue() == 0L;
     }
 
     eu.mikart.tava.data.@NotNull Identity identity(final @NotNull Object value) {

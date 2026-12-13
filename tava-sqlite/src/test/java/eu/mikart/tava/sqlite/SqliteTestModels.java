@@ -12,6 +12,7 @@ import eu.mikart.tava.schema.annotation.Generated;
 import eu.mikart.tava.schema.annotation.Identity;
 import eu.mikart.tava.schema.annotation.Index;
 import eu.mikart.tava.schema.annotation.Required;
+import org.jetbrains.annotations.Nullable;
 
 final class SqliteTestModels {
     private SqliteTestModels() {}
@@ -43,4 +44,12 @@ final class SqliteTestModels {
     record VoteStats(int total, int streak, int bestStreak) {}
 
     record PlayerSummary(String id, String name) {}
+
+    @Entity("primitive_votes")
+    record PrimitiveVote(
+            @Identity @Generated(GeneratedValue.IDENTITY) long id, String playerName, int day) {}
+
+    @Entity("vote_totals")
+    record VoteTotal(
+            @Identity String playerId, int total, @Nullable Integer lastDay) {}
 }
