@@ -3,9 +3,14 @@ package eu.mikart.tava.sqlite;
 import eu.mikart.tava.TavaException;
 import eu.mikart.tava.ValueCodecs;
 import eu.mikart.tava.jdbc.JdbcAdapter;
+import eu.mikart.tava.jdbc.JdbcProfile;
 import eu.mikart.tava.jdbc.StandardJdbcProfile;
 import eu.mikart.tava.query.Mutation;
+import eu.mikart.tava.query.Sort;
+import eu.mikart.tava.schema.EntityDefinition;
 import eu.mikart.tava.schema.FieldDefinition;
+import eu.mikart.tava.schema.GeneratedValue;
+import eu.mikart.tava.schema.LogicalType;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,10 +18,15 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.sql.DataSource;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /** Creates SQLite JDBC adapters and database backups. */
 public final class Sqlite {
@@ -37,7 +47,50 @@ public final class Sqlite {
     }
 
     /**
-     * Creates an adapter for a SQLite database file using default connection options.
+     * Creates an adapter backed by an externally managed SQLite data source and applies {@code options} PRAGMAs once
+     * per physical connection (and {@code journal_mode} once per adapter).
+     *
+     * @param dataSource source of SQLite connections
+     * @param options connection PRAGMA settings
+     * @return adapter that returns each connection to the data source after use
+     */
+    public static @NotNull JdbcAdapter connect(
+            final @NotNull DataSource dataSource, final @NotNull SqliteOptions options) {
+        Objects.requireNonNull(dataSource, "dataSource");
+        Objects.requireNonNull(options, "options");
+        Set<Connection> configured = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+        AtomicBoolean journalApplied = new AtomicBoolean();
+        return new JdbcAdapter(new Profile(), () -> {
+            Connection connection = dataSource.getConnection();
+            try {
+                Connection key = unwrapPhysical(connection);
+                boolean applyJournal = journalApplied.compareAndSet(false, true);
+                if (configured.add(key)) {
+                    SqliteConnectionPool.applyPragmas(connection, options, applyJournal);
+                }
+                return connection;
+            } catch (SQLException | RuntimeException failure) {
+                try {
+                    connection.close();
+                } catch (SQLException close) {
+                    failure.addSuppressed(close);
+                }
+                throw failure;
+            }
+        });
+    }
+
+    private static Connection unwrapPhysical(Connection connection) {
+        try {
+            Connection underlying = connection.getMetaData().getConnection();
+            return underlying != null ? underlying : connection;
+        } catch (SQLException ignored) {
+            return connection;
+        }
+    }
+
+    /**
+     * Creates an adapter for a SQLite database file using default connection options and a built-in connection pool.
      *
      * @param file database file path
      * @return SQLite JDBC adapter
@@ -48,7 +101,8 @@ public final class Sqlite {
     }
 
     /**
-     * Creates an adapter for a SQLite database file using the supplied connection options.
+     * Creates an adapter for a SQLite database file using the supplied connection options and a built-in connection
+     * pool that preserves WAL state across operations until {@link JdbcAdapter#close()}.
      *
      * @param file database file path
      * @param options connection PRAGMA settings
@@ -56,8 +110,11 @@ public final class Sqlite {
      * @throws NullPointerException if {@code file} is {@code null}
      */
     public static @NotNull JdbcAdapter file(final @NotNull Path file, final @NotNull SqliteOptions options) {
+        Objects.requireNonNull(file, "file");
+        Objects.requireNonNull(options, "options");
         final String url = "jdbc:sqlite:" + file.toAbsolutePath();
-        return new JdbcAdapter(new Profile(), () -> configured(DriverManager.getConnection(url), options));
+        SqliteConnectionPool pool = new SqliteConnectionPool(url, options, null);
+        return new JdbcAdapter(new Profile(), pool::borrow, pool::close);
     }
 
     /**
@@ -88,13 +145,8 @@ public final class Sqlite {
         final String url = "jdbc:sqlite:file:" + name + "?mode=memory&cache=shared";
         try {
             final var keepAlive = configured(DriverManager.getConnection(url), options);
-            return new JdbcAdapter(new Profile(), () -> configured(DriverManager.getConnection(url), options), () -> {
-                try {
-                    keepAlive.close();
-                } catch (SQLException failure) {
-                    throw new IllegalStateException("Close SQLite memory database", failure);
-                }
-            });
+            SqliteConnectionPool pool = new SqliteConnectionPool(url, options, keepAlive);
+            return new JdbcAdapter(new Profile(), pool::borrow, pool::close);
         } catch (SQLException failure) {
             throw new IllegalStateException("Open SQLite memory database", failure);
         }
@@ -178,6 +230,97 @@ public final class Sqlite {
                 case BINARY -> "BLOB";
                 case DECIMAL -> "NUMERIC";
                 default -> "TEXT";
+            };
+        }
+
+        @Override
+        public @NotNull String identityClause(final @NotNull FieldDefinition field) {
+            if (field.identity()
+                    && field.generated() == GeneratedValue.IDENTITY
+                    && (field.type().logicalType() == LogicalType.INT32
+                            || field.type().logicalType() == LogicalType.INT64)) {
+                return "PRIMARY KEY AUTOINCREMENT";
+            }
+            return "";
+        }
+
+        @Override
+        public boolean inlinePrimaryKey(@NotNull EntityDefinition entity, @NotNull FieldDefinition field) {
+            return entity.fields().stream().filter(FieldDefinition::identity).count() == 1
+                    && !identityClause(field).isEmpty();
+        }
+
+        @Override
+        public @NotNull String orderBy(
+                @NotNull String quotedField, @NotNull Sort.Direction direction, boolean nullable) {
+            // SQLite orders NULLs first on ASC and last on DESC natively, matching KeysetPagination without CASE WHEN.
+            return quotedField + " " + direction;
+        }
+
+        @Override
+        public @NotNull String ignoreCaseEquals(@NotNull String quotedField) {
+            return quotedField + " = ? COLLATE NOCASE";
+        }
+
+        @Override
+        public @NotNull String indexCollationClause(@NotNull String collation) {
+            return " COLLATE " + collation;
+        }
+
+        @Override
+        public @NotNull String insertIfAbsentSql(@NotNull String entity, @NotNull List<String> fields) {
+            return insertPrefix(entity, fields) + " ON CONFLICT DO NOTHING";
+        }
+
+        @Override
+        public @NotNull JdbcProfile.StatementTemplate upsertSql(
+                @NotNull String entity,
+                @NotNull List<String> conflictKeys,
+                @NotNull List<String> insertFields,
+                @NotNull List<Object> insertValues,
+                @NotNull Mutation update,
+                @Nullable String conditionSql,
+                @NotNull List<Object> conditionParameters) {
+            return onConflictUpsert(
+                    entity,
+                    conflictKeys,
+                    insertFields,
+                    insertValues,
+                    update,
+                    conditionSql,
+                    conditionParameters,
+                    List.of());
+        }
+
+        @Override
+        public @NotNull JdbcProfile.StatementTemplate upsertReturningSql(
+                @NotNull String entity,
+                @NotNull List<String> conflictKeys,
+                @NotNull List<String> insertFields,
+                @NotNull List<Object> insertValues,
+                @NotNull Mutation update,
+                @Nullable String conditionSql,
+                @NotNull List<Object> conditionParameters,
+                @NotNull List<String> returnColumns) {
+            return onConflictUpsert(
+                    entity,
+                    conflictKeys,
+                    insertFields,
+                    insertValues,
+                    update,
+                    conditionSql,
+                    conditionParameters,
+                    returnColumns);
+        }
+
+        @Override
+        public @Nullable MutationExpression expressionMutation(
+                @NotNull String quotedTable, @NotNull String quotedField, @NotNull Mutation.Operation operation) {
+            String qualified = quotedTable + "." + quotedField;
+            return switch (operation.kind()) {
+                case MAX -> new MutationExpression("MAX(" + qualified + ", ?)", List.of(operation.value()));
+                case MIN -> new MutationExpression("MIN(" + qualified + ", ?)", List.of(operation.value()));
+                default -> super.expressionMutation(quotedTable, quotedField, operation);
             };
         }
 

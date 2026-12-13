@@ -94,8 +94,24 @@ public final class Tava implements AutoCloseable {
         }
 
         @Override
+        public long executeSql(String sql, List<?> parameters) {
+            return withStore("executeSql", null, 1, store -> store.executeSql(sql, parameters));
+        }
+
+        @Override
         public Optional<EntityRecord> findOne(String entity, Predicate predicate) {
             return withStore("find", entity, 1, store -> store.findOne(entity, predicate));
+        }
+
+        @Override
+        public Optional<EntityRecord> findOne(String entity, Query query) {
+            return withStore("find", entity, 1, store -> store.findOne(entity, query));
+        }
+
+        @Override
+        public Optional<EntityRecord> findOne(
+                String entity, Query query, @Nullable Class<? extends Record> sourceType) {
+            return withStore("find", entity, 1, store -> store.findOne(entity, query, sourceType));
         }
 
         @Override
@@ -162,6 +178,43 @@ public final class Tava implements AutoCloseable {
         public MutationResult upsert(String entity, Predicate identity, EntityRecord insert, Mutation update) {
             return withStore("upsert", entity, 1, store -> store.upsert(entity, identity, insert, update));
         }
+
+        @Override
+        public MutationResult upsert(
+                String entity,
+                Predicate identity,
+                EntityRecord insert,
+                Mutation update,
+                @Nullable Predicate condition) {
+            return withStore("upsert", entity, 1, store -> store.upsert(entity, identity, insert, update, condition));
+        }
+
+        @Override
+        public Optional<EntityRecord> upsertReturning(
+                String entity,
+                Identity key,
+                EntityRecord insert,
+                Mutation update,
+                @Nullable Predicate condition,
+                List<String> returnColumns) {
+            return withStore(
+                    "upsertReturning",
+                    entity,
+                    1,
+                    store -> store.upsertReturning(entity, key, insert, update, condition, returnColumns));
+        }
+
+        @Override
+        public List<MutationResult> insertIfAbsent(String entity, List<EntityRecord> records) {
+            return withStore("insertIfAbsent", entity, records.size(), store -> store.insertIfAbsent(entity, records));
+        }
+
+        @Override
+        public List<MutationResult> upsert(
+                String entity, List<Predicate> identities, List<EntityRecord> inserts, List<Mutation> updates) {
+            return withStore(
+                    "upsert", entity, inserts.size(), store -> store.upsert(entity, identities, inserts, updates));
+        }
     };
     private final SchemaManager routedSchema = new SchemaManager() {
         @Override
@@ -195,8 +248,10 @@ public final class Tava implements AutoCloseable {
         this.adapter = Objects.requireNonNull(adapter);
         Objects.requireNonNull(executor);
         this.executor = command -> {
-            if (transactionStore.get() != null || adapter instanceof TransactionAdapter)
-                throw new TavaException.Capability("Async operations are unavailable inside a transaction");
+            if (transactionStore.get() != null
+                    || adapter instanceof TransactionAdapter
+                    || adapter instanceof SessionAdapter)
+                throw new TavaException.Capability("Async operations are unavailable inside a transaction or session");
             if (permits != null && !permits.tryAcquire())
                 throw new RejectedExecutionException("Tava async operation limit reached");
             try {
@@ -304,6 +359,77 @@ public final class Tava implements AutoCloseable {
     public <P extends Record> List<P> querySql(String sql, List<?> parameters, Class<P> projection) {
         var mapper = RecordMapper.of(projection);
         return querySql(sql, parameters).stream().map(mapper::read).toList();
+    }
+
+    /**
+     * Runs a parameterized SQL query asynchronously on the configured executor.
+     *
+     * @param sql SQL query with JDBC parameter markers
+     * @param parameters values bound in marker order
+     * @return future containing query results
+     */
+    public CompletableFuture<List<EntityRecord>> querySqlAsync(String sql, List<?> parameters) {
+        return Async.submit(() -> querySql(sql, parameters), executor);
+    }
+
+    /**
+     * Runs a parameterized SQL query asynchronously and maps result column labels to a Java record.
+     *
+     * @param <P> projection record type
+     * @param sql SQL query with JDBC parameter markers
+     * @param parameters values bound in marker order
+     * @param projection projection type
+     * @return future containing mapped query results
+     */
+    public <P extends Record> CompletableFuture<List<P>> querySqlAsync(
+            String sql, List<?> parameters, Class<P> projection) {
+        return Async.submit(() -> querySql(sql, parameters, projection), executor);
+    }
+
+    /**
+     * Runs a parameterized SQL DML statement (insert, update, delete, merge) and returns the affected row count.
+     *
+     * @param sql SQL statement with JDBC parameter markers
+     * @param parameters values bound in marker order
+     * @return affected row count
+     */
+    @Blocking
+    public long executeSql(String sql, List<?> parameters) {
+        return routedStore.executeSql(sql, parameters);
+    }
+
+    /**
+     * Runs a parameterized SQL DML statement asynchronously on the configured executor.
+     *
+     * @param sql SQL statement with JDBC parameter markers
+     * @param parameters values bound in marker order
+     * @return future containing affected row count
+     */
+    public CompletableFuture<Long> executeSqlAsync(String sql, List<?> parameters) {
+        return Async.submit(() -> executeSql(sql, parameters), executor);
+    }
+
+    /**
+     * Alias for {@link #executeSql(String, List)}.
+     *
+     * @param sql SQL statement with JDBC parameter markers
+     * @param parameters values bound in marker order
+     * @return affected row count
+     */
+    @Blocking
+    public long updateSql(String sql, List<?> parameters) {
+        return executeSql(sql, parameters);
+    }
+
+    /**
+     * Alias for {@link #executeSqlAsync(String, List)}.
+     *
+     * @param sql SQL statement with JDBC parameter markers
+     * @param parameters values bound in marker order
+     * @return future containing affected row count
+     */
+    public CompletableFuture<Long> updateSqlAsync(String sql, List<?> parameters) {
+        return executeSqlAsync(sql, parameters);
     }
 
     /**
@@ -429,14 +555,16 @@ public final class Tava implements AutoCloseable {
     @Blocking
     public <R> R transaction(final @NotNull Function<Tava, R> callback) {
         Objects.requireNonNull(callback, "callback");
-        if (transactionStore.get() != null || adapter instanceof TransactionAdapter)
-            throw new TavaException.Capability("Nested transactions are unsupported");
+        if (transactionStore.get() != null
+                || adapter instanceof TransactionAdapter
+                || adapter instanceof SessionAdapter)
+            throw new TavaException.Capability("Nested transactions or sessions are unsupported");
         Lock activeTransaction = lifecycle.readLock();
         activeTransaction.lock();
         try {
             if (closed) throw new IllegalStateException("Tava is closed");
             return adapter.transactions().transaction(store -> {
-                var scoped = new ScopedStore(store);
+                var scoped = new ScopedStore(store, false);
                 transactionStore.set(scoped);
                 try {
                     return callback.apply(new Tava(new TransactionAdapter(adapter, scoped), executor, options));
@@ -464,13 +592,93 @@ public final class Tava implements AutoCloseable {
         return Async.submit(() -> transaction(callback), executor);
     }
 
+    /**
+     * Runs the callback with a pinned adapter connection/session without starting a write transaction.
+     *
+     * @param <R> result type
+     * @param callback session work
+     * @return callback result
+     */
+    @Blocking
+    public <R> R session(final @NotNull Function<Tava, R> callback) {
+        return runSession(false, callback);
+    }
+
+    /**
+     * Runs a connection-reusing session asynchronously on the configured executor.
+     *
+     * @param <R> result type
+     * @param callback session work
+     * @return future containing the callback result
+     */
+    public <R> CompletableFuture<R> sessionAsync(final @NotNull Function<Tava, R> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return Async.submit(() -> session(callback), executor);
+    }
+
+    /**
+     * Runs a read-only connection-reusing session without starting a write transaction. Write operations inside the
+     * callback are rejected with {@link TavaException.Capability}.
+     *
+     * @param <R> result type
+     * @param callback read-only session work
+     * @return callback result
+     */
+    @Blocking
+    public <R> R readOnly(final @NotNull Function<Tava, R> callback) {
+        return runSession(true, callback);
+    }
+
+    /**
+     * Runs a read-only session asynchronously on the configured executor.
+     *
+     * @param <R> result type
+     * @param callback read-only session work
+     * @return future containing the callback result
+     */
+    public <R> CompletableFuture<R> readOnlyAsync(final @NotNull Function<Tava, R> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return Async.submit(() -> readOnly(callback), executor);
+    }
+
+    private <R> R runSession(boolean readOnly, Function<Tava, R> callback) {
+        Objects.requireNonNull(callback, "callback");
+        if (transactionStore.get() != null
+                || adapter instanceof TransactionAdapter
+                || adapter instanceof SessionAdapter)
+            throw new TavaException.Capability("Nested transactions or sessions are unsupported");
+        Lock activeSession = lifecycle.readLock();
+        activeSession.lock();
+        try {
+            if (closed) throw new IllegalStateException("Tava is closed");
+            return adapter.session(readOnly, store -> {
+                var scoped = new ScopedStore(store, readOnly);
+                transactionStore.set(scoped);
+                try {
+                    return callback.apply(new Tava(new SessionAdapter(adapter, scoped, readOnly), executor, options));
+                } finally {
+                    scoped.active = false;
+                    transactionStore.remove();
+                }
+            });
+        } finally {
+            activeSession.unlock();
+        }
+    }
+
     private static final class ScopedStore extends ForwardingEntityStore {
         private final EntityStore store;
+        private final boolean readOnly;
         private final Thread owner = Thread.currentThread();
         private volatile boolean active = true;
 
-        ScopedStore(EntityStore store) {
+        ScopedStore(EntityStore store, boolean readOnly) {
             this.store = store;
+            this.readOnly = readOnly;
+        }
+
+        private void requireWritable() {
+            if (readOnly) throw new TavaException.Capability("Write operations are not allowed in a read-only session");
         }
 
         @Override
@@ -479,9 +687,130 @@ public final class Tava implements AutoCloseable {
         }
 
         @Override
+        public Optional<EntityRecord> findOne(String entity, Query query) {
+            return delegate().findOne(entity, query);
+        }
+
+        @Override
+        public Optional<EntityRecord> findOne(
+                String entity, Query query, @Nullable Class<? extends Record> sourceType) {
+            return delegate().findOne(entity, query, sourceType);
+        }
+
+        @Override
+        public EntityRecord insert(String entity, EntityRecord record) {
+            requireWritable();
+            return super.insert(entity, record);
+        }
+
+        @Override
+        public List<EntityRecord> insert(String entity, List<EntityRecord> records) {
+            requireWritable();
+            return super.insert(entity, records);
+        }
+
+        @Override
+        public Object insertReturningKey(String entity, EntityRecord record, String keyColumn) {
+            requireWritable();
+            return super.insertReturningKey(entity, record, keyColumn);
+        }
+
+        @Override
+        public Object upsertReturningKey(
+                String entity, Identity key, EntityRecord insert, Mutation update, String returnColumn) {
+            requireWritable();
+            return super.upsertReturningKey(entity, key, insert, update, returnColumn);
+        }
+
+        @Override
+        public Optional<Number> incrementReturning(
+                String entity, Identity key, String field, Number amount, boolean create) {
+            requireWritable();
+            return super.incrementReturning(entity, key, field, amount, create);
+        }
+
+        @Override
+        public long update(String entity, Predicate predicate, Mutation mutation) {
+            requireWritable();
+            return super.update(entity, predicate, mutation);
+        }
+
+        @Override
+        public long delete(String entity, Predicate predicate) {
+            requireWritable();
+            return super.delete(entity, predicate);
+        }
+
+        @Override
+        public MutationResult insertResult(String entity, EntityRecord record) {
+            requireWritable();
+            return super.insertResult(entity, record);
+        }
+
+        @Override
+        public MutationResult updateResult(String entity, Predicate predicate, Mutation mutation) {
+            requireWritable();
+            return super.updateResult(entity, predicate, mutation);
+        }
+
+        @Override
+        public MutationResult deleteResult(String entity, Predicate predicate) {
+            requireWritable();
+            return super.deleteResult(entity, predicate);
+        }
+
+        @Override
+        public MutationResult upsert(String entity, Predicate identity, EntityRecord insert, Mutation update) {
+            requireWritable();
+            return super.upsert(entity, identity, insert, update);
+        }
+
+        @Override
+        public MutationResult upsert(
+                String entity,
+                Predicate identity,
+                EntityRecord insert,
+                Mutation update,
+                @Nullable Predicate condition) {
+            requireWritable();
+            return super.upsert(entity, identity, insert, update, condition);
+        }
+
+        @Override
+        public Optional<EntityRecord> upsertReturning(
+                String entity,
+                Identity key,
+                EntityRecord insert,
+                Mutation update,
+                @Nullable Predicate condition,
+                List<String> returnColumns) {
+            requireWritable();
+            return super.upsertReturning(entity, key, insert, update, condition, returnColumns);
+        }
+
+        @Override
+        public List<MutationResult> insertIfAbsent(String entity, List<EntityRecord> records) {
+            requireWritable();
+            return super.insertIfAbsent(entity, records);
+        }
+
+        @Override
+        public List<MutationResult> upsert(
+                String entity, List<Predicate> identities, List<EntityRecord> inserts, List<Mutation> updates) {
+            requireWritable();
+            return super.upsert(entity, identities, inserts, updates);
+        }
+
+        @Override
+        public long executeSql(String sql, List<?> parameters) {
+            requireWritable();
+            return super.executeSql(sql, parameters);
+        }
+
+        @Override
         protected EntityStore delegate() {
             if (!active || Thread.currentThread() != owner)
-                throw new IllegalStateException("Transaction handle is no longer active on its owning thread");
+                throw new IllegalStateException("Scoped handle is no longer active on its owning thread");
             return store;
         }
     }
@@ -494,7 +823,7 @@ public final class Tava implements AutoCloseable {
     private Query configured(Query query) {
         int limit = query.limit() == 0 ? options.defaultPageSize() : query.limit();
         if (limit > options.maxPageSize()) throw new IllegalArgumentException("Query exceeds maximum page size");
-        return new Query(query.predicate(), query.projection(), query.sorting(), limit, query.cursor());
+        return new Query(query.predicate(), query.projection(), query.sorting(), limit, query.cursor(), query.offset());
     }
 
     private <R> R withStore(String operation, String entity, int batchSize, Function<EntityStore, R> action) {
@@ -573,17 +902,42 @@ public final class Tava implements AutoCloseable {
         public void close() {}
     }
 
+    private record SessionAdapter(Adapter delegate, ScopedStore store, boolean readOnly) implements Adapter {
+        public String name() {
+            return delegate.name();
+        }
+
+        public Capabilities capabilities() {
+            return delegate.capabilities();
+        }
+
+        public SchemaManager schemas() {
+            throw new TavaException.Capability("Schema operations are unavailable inside a session");
+        }
+
+        public EntityStore entities() {
+            return store;
+        }
+
+        public NativeAccess nativeAccess() {
+            return store.nativeAccess();
+        }
+
+        public void close() {}
+    }
+
     /**
      * Returns access to the adapter's native driver API.
      *
-     * <p>Inside a JDBC transaction, use a native callback on the transaction's owning thread. The callback borrows the
-     * transaction connection and must leave closing, committing, and rolling back to Tava.
+     * <p>Inside a JDBC transaction or session, use a native callback on the owning thread. The callback borrows the
+     * pinned connection and must leave closing, committing, and rolling back to Tava.
      *
      * @return native access facade
      */
     public @NotNull NativeAccess nativeAccess() {
-        EntityStore scope =
-                adapter instanceof TransactionAdapter transaction ? transaction.store() : transactionStore.get();
+        EntityStore scope = adapter instanceof TransactionAdapter transaction
+                ? transaction.store()
+                : adapter instanceof SessionAdapter session ? session.store() : transactionStore.get();
         NativeAccess access = withLifecycle(() -> scope == null ? adapter.nativeAccess() : scope.nativeAccess());
         return new NativeAccess() {
             private NativeAccess access() {

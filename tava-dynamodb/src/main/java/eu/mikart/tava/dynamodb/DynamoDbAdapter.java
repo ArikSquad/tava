@@ -931,6 +931,7 @@ final class DynamoDbAdapter implements Adapter {
     }
 
     private static boolean referencesKey(Predicate predicate, String partition, String sort) {
+        if (predicate instanceof Predicate.Not not) return referencesKey(not.predicate(), partition, sort);
         if (predicate instanceof Predicate.Comparison comparison)
             return comparison.field().equals(partition) || comparison.field().equals(sort);
         if (predicate instanceof Predicate.Junction junction)
@@ -951,6 +952,9 @@ final class DynamoDbAdapter implements Adapter {
 
     private String expression(
             Predicate predicate, Map<String, String> names, Map<String, AttributeValue> values, int[] sequence) {
+        if (predicate instanceof Predicate.Not not) {
+            return "NOT (" + expression(not.predicate(), names, values, sequence) + ")";
+        }
         if (predicate instanceof Predicate.Comparison value) {
             int i = sequence[0]++;
             names.put("#f" + i, value.field());

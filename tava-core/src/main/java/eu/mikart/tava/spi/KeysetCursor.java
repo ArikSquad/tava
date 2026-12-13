@@ -97,8 +97,8 @@ public final class KeysetCursor {
         List<Object> sorting = order.stream()
                 .<Object>map(sort -> List.of(sort.field(), sort.direction().name()))
                 .toList();
-        String input = ValueCodecs.toJson(
-                List.of(context, predicate(query.predicate()), query.projection(), query.limit(), sorting));
+        String input = ValueCodecs.toJson(List.of(
+                context, predicate(query.predicate()), query.projection(), query.limit(), query.offset(), sorting));
         try {
             return HexFormat.of()
                     .formatHex(MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8)));
@@ -109,6 +109,7 @@ public final class KeysetCursor {
 
     private static Object predicate(Predicate predicate) {
         if (predicate instanceof Predicate.All) return List.of("all");
+        if (predicate instanceof Predicate.Not not) return List.of("not", predicate(not.predicate()));
         if (predicate instanceof Predicate.Comparison comparison)
             return List.of(
                     "comparison", comparison.field(), comparison.operator().name(), value(comparison.value()));

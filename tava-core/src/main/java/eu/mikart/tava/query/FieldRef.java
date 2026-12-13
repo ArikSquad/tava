@@ -184,6 +184,56 @@ public record FieldRef<R extends Record, T>(
     }
 
     /**
+     * Creates a portable string-prefix expression.
+     *
+     * @param value prefix to match
+     * @return prefix predicate
+     */
+    public TypedQuery.Filter<R> startsWith(String value) {
+        return new TypedQuery.Filter<>(Predicate.startsWith(name, value));
+    }
+
+    /**
+     * Creates a portable containment expression for a string substring or collection element.
+     *
+     * @param value substring or element to match
+     * @return contains predicate
+     */
+    public TypedQuery.Filter<R> contains(Object value) {
+        return new TypedQuery.Filter<>(Predicate.contains(name, value));
+    }
+
+    /**
+     * Creates a portable case-insensitive equality expression.
+     *
+     * @param value comparison value
+     * @return case-insensitive equality predicate
+     */
+    public TypedQuery.Filter<R> eqIgnoreCase(String value) {
+        return new TypedQuery.Filter<>(Predicate.eqIgnoreCase(name, value));
+    }
+
+    /**
+     * Creates a portable case-insensitive prefix expression.
+     *
+     * @param value prefix to match
+     * @return case-insensitive prefix predicate
+     */
+    public TypedQuery.Filter<R> startsWithIgnoreCase(String value) {
+        return new TypedQuery.Filter<>(Predicate.startsWithIgnoreCase(name, value));
+    }
+
+    /**
+     * Creates a portable case-insensitive substring expression.
+     *
+     * @param value substring to match
+     * @return case-insensitive contains predicate
+     */
+    public TypedQuery.Filter<R> containsIgnoreCase(String value) {
+        return new TypedQuery.Filter<>(Predicate.containsIgnoreCase(name, value));
+    }
+
+    /**
      * Creates a portable field expression.
      *
      * @return ascending sort

@@ -11,6 +11,7 @@ import eu.mikart.tava.query.Pages;
 import eu.mikart.tava.query.Predicate;
 import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.QueryDiagnostics;
+import eu.mikart.tava.query.TypedAggregation;
 import eu.mikart.tava.query.TypedMutation;
 import eu.mikart.tava.query.TypedQuery;
 import eu.mikart.tava.schema.FieldDefinition;
@@ -22,6 +23,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.stream.Stream;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Provides record operations for one entity type. Methods marked {@link Blocking} wait for store I/O on the calling
@@ -47,7 +49,7 @@ public class EntityHandle<T extends Record> {
      */
     @Blocking
     public <N extends Number> Optional<N> incrementReturning(
-            Identity key, FieldRef<T, N> field, N amount, boolean create) {
+            Identity key, FieldRef<?, N> field, N amount, boolean create) {
         var decode = mapper.keyReader(field.name(), field.type());
         return store.incrementReturning(name, mapper.write(key), field.name(), amount, create)
                 .map(decode);
@@ -61,7 +63,38 @@ public class EntityHandle<T extends Record> {
      */
     @Blocking
     public List<EntityRecord> aggregate(Aggregation aggregation) {
-        return store.aggregate(name, aggregation.withPredicate(mapper.write(aggregation.predicate())));
+        return store.aggregate(name, mapper.write(aggregation));
+    }
+
+    /**
+     * Computes grouped results for a typed aggregation request.
+     *
+     * @param aggregation typed grouping and metric request
+     * @return group keys and computed metrics
+     */
+    @Blocking
+    public List<EntityRecord> aggregate(TypedAggregation<T> aggregation) {
+        return aggregate(aggregation.untyped());
+    }
+
+    /**
+     * Computes grouped results asynchronously on the configured executor.
+     *
+     * @param aggregation grouping and metric request
+     * @return future containing group keys and computed metrics
+     */
+    public CompletableFuture<List<EntityRecord>> aggregateAsync(Aggregation aggregation) {
+        return Async.submit(() -> aggregate(aggregation), executor);
+    }
+
+    /**
+     * Computes grouped results asynchronously on the configured executor.
+     *
+     * @param aggregation typed grouping and metric request
+     * @return future containing group keys and computed metrics
+     */
+    public CompletableFuture<List<EntityRecord>> aggregateAsync(TypedAggregation<T> aggregation) {
+        return Async.submit(() -> aggregate(aggregation), executor);
     }
 
     /**
@@ -187,6 +220,30 @@ public class EntityHandle<T extends Record> {
     }
 
     /**
+     * Reads the first record matching a typed query (supporting ordering, projection, and offset).
+     *
+     * @param query query specifying filter, projection, ordering, and offset
+     * @return first matching record, if present
+     */
+    @Blocking
+    public Optional<T> findFirst(TypedQuery<T> query) {
+        return findOne(query.untyped());
+    }
+
+    /**
+     * Reads the first projected record matching a typed query.
+     *
+     * @param <P> projection record type
+     * @param query query specifying filter, ordering, and offset
+     * @param projectionType class of the projected record
+     * @return first projected record, if present
+     */
+    @Blocking
+    public <P extends Record> Optional<P> findFirst(TypedQuery<T> query, Class<P> projectionType) {
+        return findOne(query.untyped(), projectionType);
+    }
+
+    /**
      * Lazily follows a typed query across pages.
      *
      * @param query initial page request
@@ -194,6 +251,204 @@ public class EntityHandle<T extends Record> {
      */
     public Stream<T> stream(TypedQuery<T> query) {
         return stream(query.untyped());
+    }
+
+    /**
+     * Creates a lazy, single-use traversal of pages bound to a typed query.
+     *
+     * @param query initial typed query
+     * @return page iterator, including empty pages
+     */
+    public Pages.Cursor<T> pages(TypedQuery<T> query) {
+        return pages(query.untyped());
+    }
+
+    /**
+     * Lazily follows a typed query across projected pages.
+     *
+     * @param <P> projection record type
+     * @param query initial page request
+     * @param projectionType projection class
+     * @return sequential stream of projected records
+     */
+    public <P extends Record> Stream<P> stream(TypedQuery<T> query, Class<P> projectionType) {
+        return stream(query.untyped(), projectionType);
+    }
+
+    /**
+     * Creates a lazy, single-use traversal of projected pages bound to a typed query.
+     *
+     * @param <P> projection record type
+     * @param query initial typed query
+     * @param projectionType projection class
+     * @return page iterator of projected records
+     */
+    public <P extends Record> Pages.Cursor<P> pages(TypedQuery<T> query, Class<P> projectionType) {
+        return pages(query.untyped(), projectionType);
+    }
+
+    /**
+     * Finds one page for a typed query.
+     *
+     * @param query page request
+     * @return one page of matching records
+     */
+    @Blocking
+    public Page<T> findPage(TypedQuery<T> query) {
+        return find(query);
+    }
+
+    /**
+     * Finds one projected page for a typed query.
+     *
+     * @param <P> projection record type
+     * @param query page request
+     * @param projectionType projection class
+     * @return one projected page
+     */
+    @Blocking
+    public <P extends Record> Page<P> findPage(TypedQuery<T> query, Class<P> projectionType) {
+        return find(query, projectionType);
+    }
+
+    /**
+     * Runs a typed query asynchronously on the configured executor.
+     *
+     * @param query page request
+     * @return asynchronous page
+     */
+    public CompletableFuture<Page<T>> findAsync(TypedQuery<T> query) {
+        return findAsync(query.untyped());
+    }
+
+    /**
+     * Runs a projected typed query asynchronously on the configured executor.
+     *
+     * @param <P> projection record type
+     * @param query page request
+     * @param projectionType projection class
+     * @return asynchronous projected page
+     */
+    public <P extends Record> CompletableFuture<Page<P>> findAsync(TypedQuery<T> query, Class<P> projectionType) {
+        return findAsync(query.untyped(), projectionType);
+    }
+
+    /**
+     * Finds one page for a typed query on the configured executor.
+     *
+     * @param query page request
+     * @return asynchronous page
+     */
+    public CompletableFuture<Page<T>> findPageAsync(TypedQuery<T> query) {
+        return findPageAsync(query.untyped());
+    }
+
+    /**
+     * Finds one projected page for a typed query on the configured executor.
+     *
+     * @param <P> projection record type
+     * @param query page request
+     * @param projectionType projection class
+     * @return asynchronous projected page
+     */
+    public <P extends Record> CompletableFuture<Page<P>> findPageAsync(TypedQuery<T> query, Class<P> projectionType) {
+        return findPageAsync(query.untyped(), projectionType);
+    }
+
+    /**
+     * Finds the first record matching a typed filter on the configured executor.
+     *
+     * @param filter condition selecting records
+     * @return future containing the matching record, if present
+     */
+    public CompletableFuture<Optional<T>> findFirstAsync(TypedQuery.Filter<T> filter) {
+        return Async.submit(() -> findFirst(filter), executor);
+    }
+
+    /**
+     * Finds the first record matching a typed query on the configured executor.
+     *
+     * @param query query specifying filter, ordering, and offset
+     * @return future containing the matching record, if present
+     */
+    public CompletableFuture<Optional<T>> findFirstAsync(TypedQuery<T> query) {
+        return Async.submit(() -> findFirst(query), executor);
+    }
+
+    /**
+     * Finds the first projected record matching a typed query on the configured executor.
+     *
+     * @param <P> projection record type
+     * @param query query specifying filter, ordering, and offset
+     * @param projectionType projection class
+     * @return future containing the projected record, if present
+     */
+    public <P extends Record> CompletableFuture<Optional<P>> findFirstAsync(
+            TypedQuery<T> query, Class<P> projectionType) {
+        return Async.submit(() -> findFirst(query, projectionType), executor);
+    }
+
+    /**
+     * Counts records matching a typed filter on the configured executor.
+     *
+     * @param filter condition selecting records
+     * @return future containing the matching count
+     */
+    public CompletableFuture<Long> countAsync(TypedQuery.Filter<T> filter) {
+        return countAsync(filter.predicate());
+    }
+
+    /**
+     * Checks whether any record matches a typed filter on the configured executor.
+     *
+     * @param filter condition selecting records
+     * @return future containing whether a match exists
+     */
+    public CompletableFuture<Boolean> existsAsync(TypedQuery.Filter<T> filter) {
+        return existsAsync(filter.predicate());
+    }
+
+    /**
+     * Deletes records matching a typed filter on the configured executor.
+     *
+     * @param filter condition selecting records
+     * @return future containing the deleted count
+     */
+    public CompletableFuture<Long> deleteAsync(TypedQuery.Filter<T> filter) {
+        return deleteAsync(filter.predicate());
+    }
+
+    /**
+     * Updates records matching a typed filter on the configured executor.
+     *
+     * @param filter condition selecting records
+     * @param mutation changes to apply
+     * @return future containing the updated count
+     */
+    public CompletableFuture<Long> updateAsync(TypedQuery.Filter<T> filter, TypedMutation<T> mutation) {
+        return updateAsync(filter.predicate(), mutation.untyped());
+    }
+
+    /**
+     * Applies a typed mutation by scalar identity on the configured executor.
+     *
+     * @param id record identity
+     * @param mutation changes to apply
+     * @return future containing the update outcome
+     */
+    public CompletableFuture<MutationResult> updateByIdAsync(Object id, TypedMutation<T> mutation) {
+        return updateByIdAsync(id, mutation.untyped());
+    }
+
+    /**
+     * Applies a typed mutation by identity on the configured executor.
+     *
+     * @param id record identity
+     * @param mutation changes to apply
+     * @return future containing the update outcome
+     */
+    public CompletableFuture<MutationResult> updateByIdAsync(Identity id, TypedMutation<T> mutation) {
+        return updateByIdAsync(id, mutation.untyped());
     }
 
     EntityHandle(
@@ -287,6 +542,46 @@ public class EntityHandle<T extends Record> {
     public @NotNull Optional<T> findOne(final @NotNull Predicate predicate) {
         return store.findOne(name, mapper.write(predicate == null ? Predicate.all() : predicate))
                 .map(mapper::read);
+    }
+
+    /**
+     * Finds the first record matching a query's predicate, projection, sorting, and offset.
+     *
+     * @param query query specifying filter, ordering, and offset
+     * @return matching record, or empty if none matches
+     */
+    @Blocking
+    public @NotNull Optional<T> findOne(final @NotNull Query query) {
+        return store.findOne(name, mapper.write(query), mapper.type()).map(mapper::read);
+    }
+
+    /**
+     * Finds the first projected record matching a query's predicate, sorting, and offset.
+     *
+     * @param <P> projection record type
+     * @param query query specifying filter, ordering, and offset
+     * @param projectionType projection record class
+     * @return matching projected record, or empty if none matches
+     */
+    @Blocking
+    public <P extends Record> @NotNull Optional<P> findOne(
+            final @NotNull Query query, final @NotNull Class<P> projectionType) {
+        var fields = RecordSchemas.describe(projectionType).fields().stream()
+                .map(FieldDefinition::name)
+                .toList();
+        Query selected = new Query(query.predicate(), fields, query.sorting(), 1, null, query.offset());
+        var projection = RecordMapper.of(projectionType);
+        return store.findOne(name, mapper.write(selected), mapper.type()).map(projection::read);
+    }
+
+    /**
+     * Runs {@link #findOne(Query)} asynchronously on the configured executor.
+     *
+     * @param query query specifying filter, ordering, and offset
+     * @return future containing the matching record, if present
+     */
+    public @NotNull CompletableFuture<Optional<T>> findOneAsync(final @NotNull Query query) {
+        return Async.submit(() -> findOne(query), executor);
     }
 
     /**
@@ -449,6 +744,87 @@ public class EntityHandle<T extends Record> {
     }
 
     /**
+     * Inserts a record or conditionally updates the existing record when {@code updateCondition} holds.
+     *
+     * @param record record to insert or use as the update source
+     * @param updateCondition condition evaluated on conflict before applying the update
+     * @return detailed insert, update, or unchanged outcome
+     */
+    @Blocking
+    public @NotNull MutationResult upsert(final @NotNull T record, final @Nullable Predicate updateCondition) {
+        return store.upsert(
+                name,
+                mapper.write(mapper.identity(record).predicate()),
+                mapper.write(record),
+                mapper.update(record),
+                updateCondition == null ? null : mapper.write(updateCondition));
+    }
+
+    /**
+     * Inserts a record or conditionally updates the existing record when {@code updateCondition} holds.
+     *
+     * @param record record to insert or use as the update source
+     * @param updateCondition typed condition evaluated on conflict before applying the update
+     * @return detailed insert, update, or unchanged outcome
+     */
+    @Blocking
+    public @NotNull MutationResult upsert(
+            final @NotNull T record, final @NotNull TypedQuery.Filter<T> updateCondition) {
+        return upsert(record, updateCondition.predicate());
+    }
+
+    /**
+     * Upserts by a unique key, optionally guarding the update with a condition, and returns selected columns.
+     *
+     * @param key unique key values also present in {@code insert}
+     * @param insert record to insert
+     * @param update mutation applied on conflict
+     * @param updateCondition optional condition evaluated on conflict, or {@code null}
+     * @param returnColumns mapped column names to return
+     * @return returned column values, or empty if the condition prevented updating
+     */
+    @Blocking
+    public @NotNull Optional<EntityRecord> upsertReturning(
+            final @NotNull Identity key,
+            final @NotNull T insert,
+            final @NotNull Mutation update,
+            final @Nullable Predicate updateCondition,
+            final @NotNull List<String> returnColumns) {
+        return store.upsertReturning(
+                name,
+                mapper.write(key),
+                mapper.write(insert),
+                mapper.write(update),
+                updateCondition == null ? null : mapper.write(updateCondition),
+                returnColumns);
+    }
+
+    /**
+     * Upserts by a unique key and returns a projected record from the affected row.
+     *
+     * @param <P> projection record type
+     * @param key unique key values also present in {@code insert}
+     * @param insert record to insert
+     * @param update mutation applied on conflict
+     * @param updateCondition optional condition evaluated on conflict, or {@code null}
+     * @param projectionType projection record class
+     * @return projected record, or empty if the condition prevented updating
+     */
+    @Blocking
+    public <P extends Record> @NotNull Optional<P> upsertReturning(
+            final @NotNull Identity key,
+            final @NotNull T insert,
+            final @NotNull Mutation update,
+            final @Nullable Predicate updateCondition,
+            final @NotNull Class<P> projectionType) {
+        var fields = RecordSchemas.describe(projectionType).fields().stream()
+                .map(FieldDefinition::name)
+                .toList();
+        var projection = RecordMapper.of(projectionType);
+        return upsertReturning(key, insert, update, updateCondition, fields).map(projection::read);
+    }
+
+    /**
      * Finds a record by a scalar identity value on the configured executor. The returned future completes exceptionally
      * if the lookup fails.
      *
@@ -550,7 +926,8 @@ public class EntityHandle<T extends Record> {
         var fields = RecordSchemas.describe(projectionType).fields().stream()
                 .map(FieldDefinition::name)
                 .toList();
-        Query selected = new Query(query.predicate(), fields, query.sorting(), query.limit(), query.cursor());
+        Query selected =
+                new Query(query.predicate(), fields, query.sorting(), query.limit(), query.cursor(), query.offset());
         var page = store.find(name, mapper.write(selected), mapper.type());
         var projection = RecordMapper.of(projectionType);
         return new Page<>(page.items().stream().map(projection::read).toList(), page.nextCursor());
@@ -853,7 +1230,8 @@ public class EntityHandle<T extends Record> {
      */
     @Blocking
     public List<MutationResult> insertIfAbsent(List<T> records) {
-        return records.stream().map(this::insertIfAbsent).toList();
+        if (records.isEmpty()) return List.of();
+        return store.insertIfAbsent(name, records.stream().map(mapper::write).toList());
     }
 
     /**
@@ -877,7 +1255,13 @@ public class EntityHandle<T extends Record> {
      */
     @Blocking
     public List<MutationResult> upsert(List<T> records) {
-        return records.stream().map(this::upsert).toList();
+        if (records.isEmpty()) return List.of();
+        var identities = records.stream()
+                .map(record -> mapper.write(mapper.identity(record).predicate()))
+                .toList();
+        var inserts = records.stream().map(mapper::write).toList();
+        var updates = records.stream().map(mapper::update).toList();
+        return store.upsert(name, identities, inserts, updates);
     }
 
     /**

@@ -13,13 +13,13 @@ import eu.mikart.tava.query.QueryDiagnostics;
 import eu.mikart.tava.schema.FieldDefinition;
 import eu.mikart.tava.schema.RecordSchemas;
 import eu.mikart.tava.spi.EntityStore;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.stream.Stream;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /** Provides dynamic reads and writes for one named entity. */
 public final class Records {
@@ -101,6 +101,16 @@ public final class Records {
     }
 
     /**
+     * Computes grouped results asynchronously on the configured executor.
+     *
+     * @param aggregation grouping and metric request
+     * @return future containing group keys and computed metrics
+     */
+    public CompletableFuture<List<EntityRecord>> aggregateAsync(Aggregation aggregation) {
+        return Async.submit(() -> aggregate(aggregation), executor);
+    }
+
+    /**
      * Inserts a batch of records.
      *
      * @param records records to insert
@@ -132,6 +142,27 @@ public final class Records {
     @Blocking
     public @NotNull Optional<EntityRecord> findOne(final @NotNull Predicate predicate) {
         return store.findOne(entity, predicate);
+    }
+
+    /**
+     * Returns the first record matching a query's predicate, projection, sorting, and offset.
+     *
+     * @param query query specifying filter, projection, ordering, and offset
+     * @return matching record, if any
+     */
+    @Blocking
+    public @NotNull Optional<EntityRecord> findOne(final @NotNull Query query) {
+        return store.findOne(entity, query);
+    }
+
+    /**
+     * Runs {@link #findOne(Query)} asynchronously on the configured executor.
+     *
+     * @param query query specifying filter, projection, ordering, and offset
+     * @return future containing the matching record, if any
+     */
+    public @NotNull CompletableFuture<Optional<EntityRecord>> findOneAsync(final @NotNull Query query) {
+        return Async.submit(() -> findOne(query), executor);
     }
 
     /**
@@ -214,6 +245,44 @@ public final class Records {
     public @NotNull MutationResult upsert(
             final @NotNull Identity id, final @NotNull EntityRecord insert, final @NotNull Mutation update) {
         return store.upsert(entity, id.predicate(), insert, update);
+    }
+
+    /**
+     * Inserts or conditionally updates the record matching an identity when {@code updateCondition} holds.
+     *
+     * @param id record identity
+     * @param insert values used when no record matches
+     * @param update mutations applied to a matching record
+     * @param updateCondition optional condition evaluated on conflict, or {@code null}
+     * @return mutation outcome
+     */
+    @Blocking
+    public @NotNull MutationResult upsert(
+            final @NotNull Identity id,
+            final @NotNull EntityRecord insert,
+            final @NotNull Mutation update,
+            final @Nullable Predicate updateCondition) {
+        return store.upsert(entity, id.predicate(), insert, update, updateCondition);
+    }
+
+    /**
+     * Upserts by a unique key, optionally guarding the update with a condition, and returns multiple columns.
+     *
+     * @param key unique key values also present in {@code insert}
+     * @param insert values to insert
+     * @param update mutation applied on conflict
+     * @param updateCondition optional condition evaluated on conflict, or {@code null}
+     * @param returnColumns columns to return from the affected row
+     * @return returned column values, or empty if the condition prevented updating
+     */
+    @Blocking
+    public @NotNull Optional<EntityRecord> upsertReturning(
+            final @NotNull Identity key,
+            final @NotNull EntityRecord insert,
+            final @NotNull Mutation update,
+            final @Nullable Predicate updateCondition,
+            final @NotNull List<String> returnColumns) {
+        return store.upsertReturning(entity, key, insert, update, updateCondition, returnColumns);
     }
 
     /**
@@ -308,7 +377,8 @@ public final class Records {
         var fields = RecordSchemas.describe(projectionType).fields().stream()
                 .map(FieldDefinition::name)
                 .toList();
-        Query selected = new Query(query.predicate(), fields, query.sorting(), query.limit(), query.cursor());
+        Query selected =
+                new Query(query.predicate(), fields, query.sorting(), query.limit(), query.cursor(), query.offset());
         var page = store.find(entity, selected);
         var projection = RecordMapper.of(projectionType);
         return new Page<>(page.items().stream().map(projection::read).toList(), page.nextCursor());
@@ -589,7 +659,8 @@ public final class Records {
      */
     @Blocking
     public List<MutationResult> insertIfAbsent(List<EntityRecord> records) {
-        return records.stream().map(this::insertIfAbsent).toList();
+        if (records.isEmpty()) return List.of();
+        return store.insertIfAbsent(entity, records);
     }
 
     /**
@@ -619,11 +690,8 @@ public final class Records {
         if (identities.size() != inserts.size() || identities.size() != updates.size()) {
             throw new IllegalArgumentException("Bulk upsert lists must have the same size");
         }
-        var results = new ArrayList<MutationResult>(identities.size());
-        for (int index = 0; index < identities.size(); index++) {
-            results.add(upsert(identities.get(index), inserts.get(index), updates.get(index)));
-        }
-        return List.copyOf(results);
+        if (identities.isEmpty()) return List.of();
+        return store.upsert(entity, identities.stream().map(Identity::predicate).toList(), inserts, updates);
     }
 
     /**

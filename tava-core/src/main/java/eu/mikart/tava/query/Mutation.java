@@ -20,6 +20,12 @@ public record Mutation(
     public enum Kind {
         /** Adds a numeric amount to a field. */
         INCREMENT,
+        /** Keeps the greater of the existing field value and the supplied operand. */
+        MAX,
+        /** Keeps the lesser of the existing field value and the supplied operand. */
+        MIN,
+        /** Sets the field value only when the existing value is {@code null}. */
+        SET_IF_NULL,
         /** Adds a collection value only if the collection does not already contain it. */
         APPEND_IF_ABSENT,
         /**
@@ -100,7 +106,7 @@ public record Mutation(
          * @return this builder
          * @throws NullPointerException if {@code field} is {@code null}
          */
-        public <T> @NotNull Builder set(final @NotNull FieldRef<Record, T> field, final @Nullable T value) {
+        public <T> @NotNull Builder set(final @NotNull FieldRef<?, T> field, final @Nullable T value) {
             return set(field.name(), value);
         }
 
@@ -113,12 +119,91 @@ public record Mutation(
          * @throws NullPointerException if {@code field} or {@code amount} is {@code null}
          */
         public @NotNull Builder increment(
-                final @NotNull FieldRef<Record, ? extends Number> field, final @NotNull Number amount) {
+                final @NotNull FieldRef<?, ? extends Number> field, final @NotNull Number amount) {
             Objects.requireNonNull(field, "field");
             Objects.requireNonNull(amount, "amount");
             operations.put(field.name(), new Operation(Kind.INCREMENT, amount));
             return this;
         }
+
+        /**
+         * Atomically updates a field to the greater of its current value and {@code value}.
+         *
+         * @param field field name
+         * @param value candidate value
+         * @return this builder
+         */
+        public @NotNull Builder max(final @NotNull String field, final @NotNull Object value) {
+            Objects.requireNonNull(field, "field");
+            Objects.requireNonNull(value, "value");
+            operations.put(field, new Operation(Kind.MAX, value));
+            return this;
+        }
+
+        /**
+         * Atomically updates a field to the greater of its current value and {@code value}.
+         *
+         * @param <T> field value type
+         * @param field field reference
+         * @param value candidate value
+         * @return this builder
+         */
+        public <T> @NotNull Builder max(final @NotNull FieldRef<?, T> field, final @NotNull T value) {
+            return max(field.name(), value);
+        }
+
+        /**
+         * Atomically updates a field to the lesser of its current value and {@code value}.
+         *
+         * @param field field name
+         * @param value candidate value
+         * @return this builder
+         */
+        public @NotNull Builder min(final @NotNull String field, final @NotNull Object value) {
+            Objects.requireNonNull(field, "field");
+            Objects.requireNonNull(value, "value");
+            operations.put(field, new Operation(Kind.MIN, value));
+            return this;
+        }
+
+        /**
+         * Atomically updates a field to the lesser of its current value and {@code value}.
+         *
+         * @param <T> field value type
+         * @param field field reference
+         * @param value candidate value
+         * @return this builder
+         */
+        public <T> @NotNull Builder min(final @NotNull FieldRef<?, T> field, final @NotNull T value) {
+            return min(field.name(), value);
+        }
+
+        /**
+         * Atomically sets a field to {@code value} only when its current value is {@code null}.
+         *
+         * @param field field name
+         * @param value fallback value
+         * @return this builder
+         */
+        public @NotNull Builder setIfNull(final @NotNull String field, final @NotNull Object value) {
+            Objects.requireNonNull(field, "field");
+            Objects.requireNonNull(value, "value");
+            operations.put(field, new Operation(Kind.SET_IF_NULL, value));
+            return this;
+        }
+
+        /**
+         * Atomically sets a field to {@code value} only when its current value is {@code null}.
+         *
+         * @param <T> field value type
+         * @param field field reference
+         * @param value fallback value
+         * @return this builder
+         */
+        public <T> @NotNull Builder setIfNull(final @NotNull FieldRef<?, T> field, final @NotNull T value) {
+            return setIfNull(field.name(), value);
+        }
+
         /**
          * Atomically adds a value only when the collection does not already contain it.
          *
@@ -129,7 +214,7 @@ public record Mutation(
          * @throws NullPointerException if {@code field} is {@code null}
          */
         public <T> @NotNull Builder appendIfAbsent(
-                final @NotNull FieldRef<Record, ? extends Collection<T>> field, final @Nullable T value) {
+                final @NotNull FieldRef<?, ? extends Collection<T>> field, final @Nullable T value) {
             operations.put(field.name(), new Operation(Kind.APPEND_IF_ABSENT, value));
             return this;
         }
@@ -145,7 +230,7 @@ public record Mutation(
          */
         @Deprecated(since = "1.3.0", forRemoval = false)
         public <T> @NotNull Builder append(
-                final @NotNull FieldRef<Record, ? extends Collection<T>> field, final @Nullable T value) {
+                final @NotNull FieldRef<?, ? extends Collection<T>> field, final @Nullable T value) {
             return appendIfAbsent(field, value);
         }
 
@@ -159,7 +244,7 @@ public record Mutation(
          * @throws NullPointerException if {@code field} is {@code null}
          */
         public <T> @NotNull Builder remove(
-                final @NotNull FieldRef<Record, ? extends Collection<T>> field, final @Nullable T value) {
+                final @NotNull FieldRef<?, ? extends Collection<T>> field, final @Nullable T value) {
             operations.put(field.name(), new Operation(Kind.REMOVE, value));
             return this;
         }

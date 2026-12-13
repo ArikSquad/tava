@@ -1,9 +1,13 @@
 package eu.mikart.tava.schema;
 
+import eu.mikart.tava.query.Sort;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.Range;
 
 /** Builds an entity definition from field, index, and adapter-setting declarations. */
@@ -12,6 +16,8 @@ public final class EntityBuilder {
     private final List<FieldDefinition> fields = new ArrayList<>();
     private final List<FieldBuilder> fluentFields = new ArrayList<>();
     private final List<IndexDefinition> indexes = new ArrayList<>();
+    private final List<Map<String, Object>> foreignKeys = new ArrayList<>();
+    private final List<Map<String, Object>> checks = new ArrayList<>();
     private final Map<String, Object> settings = new LinkedHashMap<>();
 
     /**
@@ -202,6 +208,97 @@ public final class EntityBuilder {
     }
 
     /**
+     * Adds a complete index definition.
+     *
+     * @param index index definition
+     * @return this entity builder
+     */
+    public EntityBuilder index(IndexDefinition index) {
+        indexes.add(Objects.requireNonNull(index, "index"));
+        return this;
+    }
+
+    /**
+     * Adds an index configured with per-column sort directions and collations.
+     *
+     * @param name index name
+     * @param unique whether the index enforces uniqueness
+     * @param config callback configuring the index columns
+     * @return this entity builder
+     */
+    public EntityBuilder index(String name, boolean unique, Consumer<IndexBuilder> config) {
+        IndexBuilder builder = new IndexBuilder(name, unique);
+        Objects.requireNonNull(config, "config").accept(builder);
+        indexes.add(builder.build());
+        return this;
+    }
+
+    /**
+     * Adds a foreign-key constraint.
+     *
+     * @param foreignKey foreign-key definition
+     * @return this entity builder
+     */
+    public EntityBuilder foreignKey(ForeignKeyDefinition foreignKey) {
+        foreignKeys.add(Objects.requireNonNull(foreignKey, "foreignKey").toSettings());
+        return this;
+    }
+
+    /**
+     * Adds a foreign-key constraint.
+     *
+     * @param name constraint name
+     * @param fields local field names
+     * @param targetEntity referenced entity name
+     * @param targetFields referenced field names
+     * @param onDelete action when referenced record is deleted
+     * @param onUpdate action when referenced record is updated
+     * @return this entity builder
+     */
+    public EntityBuilder foreignKey(
+            String name,
+            List<String> fields,
+            String targetEntity,
+            List<String> targetFields,
+            ReferentialAction onDelete,
+            ReferentialAction onUpdate) {
+        return foreignKey(new ForeignKeyDefinition(name, fields, targetEntity, targetFields, onDelete, onUpdate));
+    }
+
+    /**
+     * Adds an unnamed SQL {@code CHECK} constraint.
+     *
+     * @param expression SQL check expression
+     * @return this entity builder
+     */
+    public EntityBuilder check(String expression) {
+        return check(null, expression);
+    }
+
+    /**
+     * Adds a SQL {@code CHECK} constraint.
+     *
+     * @param name optional constraint name
+     * @param expression SQL check expression
+     * @return this entity builder
+     */
+    public EntityBuilder check(@Nullable String name, String expression) {
+        checks.add(new CheckDefinition(name, expression).toSettings());
+        return this;
+    }
+
+    /**
+     * Sets dialect-specific table options appended to {@code CREATE TABLE}.
+     *
+     * @param options SQL table options fragment
+     * @return this entity builder
+     */
+    public EntityBuilder tableOptions(String options) {
+        settings.put(EntityDefinition.SETTING_TABLE_OPTIONS, Objects.requireNonNull(options, "options"));
+        return this;
+    }
+
+    /**
      * Adds an adapter-specific entity setting.
      *
      * @param key setting name
@@ -222,7 +319,69 @@ public final class EntityBuilder {
     public EntityDefinition build() {
         List<FieldDefinition> definitions = new ArrayList<>(fields);
         fluentFields.stream().map(FieldBuilder::build).forEach(definitions::add);
-        return new EntityDefinition(name, definitions, indexes, settings);
+        Map<String, Object> allSettings = new LinkedHashMap<>(settings);
+        if (!foreignKeys.isEmpty()) allSettings.put(EntityDefinition.SETTING_FOREIGN_KEYS, List.copyOf(foreignKeys));
+        if (!checks.isEmpty()) allSettings.put(EntityDefinition.SETTING_CHECKS, List.copyOf(checks));
+        return new EntityDefinition(name, definitions, indexes, allSettings);
+    }
+
+    /** Configures columns, sort directions, and collations for an index. */
+    public static final class IndexBuilder {
+        private final String name;
+        private final boolean unique;
+        private final List<String> fields = new ArrayList<>();
+        private final Map<String, Object> settings = new LinkedHashMap<>();
+
+        private IndexBuilder(String name, boolean unique) {
+            this.name = name;
+            this.unique = unique;
+        }
+
+        /**
+         * Adds an ascending column to the index.
+         *
+         * @param field field name
+         * @return this builder
+         */
+        public IndexBuilder column(String field) {
+            return column(field, Sort.Direction.ASC, null);
+        }
+
+        /**
+         * Adds a column with an explicit sort direction.
+         *
+         * @param field field name
+         * @param direction sort direction
+         * @return this builder
+         */
+        public IndexBuilder column(String field, Sort.Direction direction) {
+            return column(field, direction, null);
+        }
+
+        /**
+         * Adds a column with an explicit sort direction and collation.
+         *
+         * @param field field name
+         * @param direction sort direction
+         * @param collation optional collation name, or {@code null}
+         * @return this builder
+         */
+        public IndexBuilder column(String field, Sort.Direction direction, @Nullable String collation) {
+            Objects.requireNonNull(field, "field");
+            Objects.requireNonNull(direction, "direction");
+            fields.add(field);
+            if (direction == Sort.Direction.DESC) {
+                settings.put(IndexDefinition.DIRECTION_PREFIX + field, direction.name());
+            }
+            if (collation != null && !collation.isBlank()) {
+                settings.put(IndexDefinition.COLLATION_PREFIX + field, collation);
+            }
+            return this;
+        }
+
+        private IndexDefinition build() {
+            return new IndexDefinition(name, fields, unique, settings);
+        }
     }
 
     /** Configures one field before it is included in its entity definition. */
@@ -340,6 +499,82 @@ public final class EntityBuilder {
                 @Range(from = 1, to = Integer.MAX_VALUE) int precision,
                 @Range(from = 0, to = Integer.MAX_VALUE) int scale) {
             type = FieldType.decimal(precision, scale);
+            return this;
+        }
+
+        /**
+         * Sets the column collation name (e.g. {@code "NOCASE"}).
+         *
+         * @param collation collation name
+         * @return this field builder
+         */
+        public FieldBuilder collation(String collation) {
+            settings.put(FieldDefinition.SETTING_COLLATION, Objects.requireNonNull(collation, "collation"));
+            return this;
+        }
+
+        /**
+         * Sets the column character set (e.g. {@code "utf8mb4"}).
+         *
+         * @param charset character set name
+         * @return this field builder
+         */
+        public FieldBuilder charset(String charset) {
+            settings.put(FieldDefinition.SETTING_CHARSET, Objects.requireNonNull(charset, "charset"));
+            return this;
+        }
+
+        /**
+         * Sets a SQL {@code DEFAULT} expression for the column.
+         *
+         * @param expression SQL default expression
+         * @return this field builder
+         */
+        public FieldBuilder defaultValue(String expression) {
+            settings.put(FieldDefinition.SETTING_DEFAULT, Objects.requireNonNull(expression, "expression"));
+            return this;
+        }
+
+        /**
+         * Adds a foreign-key constraint from this field to the target entity and field.
+         *
+         * @param targetEntity referenced entity name
+         * @param targetField referenced field name
+         * @return this field builder
+         */
+        public FieldBuilder references(String targetEntity, String targetField) {
+            return references(targetEntity, targetField, ReferentialAction.NO_ACTION, ReferentialAction.NO_ACTION);
+        }
+
+        /**
+         * Adds a foreign-key constraint from this field to the target entity and field with referential actions.
+         *
+         * @param targetEntity referenced entity name
+         * @param targetField referenced field name
+         * @param onDelete action when referenced record is deleted
+         * @param onUpdate action when referenced record is updated
+         * @return this field builder
+         */
+        public FieldBuilder references(
+                String targetEntity, String targetField, ReferentialAction onDelete, ReferentialAction onUpdate) {
+            entity.foreignKey(
+                    entity.name + "_" + name + "_fk",
+                    List.of(name),
+                    targetEntity,
+                    List.of(targetField),
+                    onDelete,
+                    onUpdate);
+            return this;
+        }
+
+        /**
+         * Adds a SQL {@code CHECK} constraint to the owning entity.
+         *
+         * @param expression SQL check expression
+         * @return this field builder
+         */
+        public FieldBuilder check(String expression) {
+            entity.check(expression);
             return this;
         }
 

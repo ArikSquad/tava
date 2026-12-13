@@ -56,6 +56,22 @@ public final class KeysetPagination {
      * @since 1.3.0
      */
     public static Predicate after(List<Sort> order, List<?> values) {
+        return after(order, values, Set.of());
+    }
+
+    /**
+     * Builds the predicate for records after a continuation position, omitting null fallback branches on columns known
+     * to be non-nullable.
+     *
+     * @param order complete effective ordering
+     * @param values position values in order
+     * @param nonNullFields field names guaranteed to be non-null
+     * @return predicate for subsequent records
+     * @throws NullPointerException if any argument is {@code null}
+     * @throws IllegalArgumentException if the order is empty, value counts differ, or the position has no successor
+     */
+    public static Predicate after(List<Sort> order, List<?> values, Set<String> nonNullFields) {
+        Objects.requireNonNull(nonNullFields, "nonNullFields");
         if (order.isEmpty() || order.size() != values.size())
             throw new IllegalArgumentException("Invalid continuation values");
         List<Predicate> alternatives = new ArrayList<>();
@@ -69,7 +85,9 @@ public final class KeysetPagination {
             } else if (sort.direction() == Sort.Direction.ASC) {
                 next = Predicate.gt(sort.field(), value);
             } else {
-                next = Predicate.or(Predicate.lt(sort.field(), value), Predicate.isNull(sort.field()));
+                next = nonNullFields.contains(sort.field())
+                        ? Predicate.lt(sort.field(), value)
+                        : Predicate.or(Predicate.lt(sort.field(), value), Predicate.isNull(sort.field()));
             }
             if (next != null) {
                 List<Predicate> branch = new ArrayList<>(equalPrefix);

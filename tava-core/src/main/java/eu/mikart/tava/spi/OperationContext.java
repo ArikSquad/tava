@@ -43,24 +43,27 @@ public final class OperationContext implements AutoCloseable {
         this.timeout = Objects.requireNonNull(timeout, "timeout");
         this.signal = signal;
         if (timeout.isNegative()) throw new IllegalArgumentException("timeout must be non-negative");
-        timeout.toNanos();
+        long timeoutNanos = timeout.toNanos();
         CURRENT.set(this);
-        timer = timeout.isZero() && signal == null
-                ? null
-                : TIMER.scheduleAtFixedRate(
-                        () -> {
-                            try {
-                                if (owner.isInterrupted()
-                                        || (signal != null && signal.getAsBoolean())
-                                        || (!timeout.isZero() && System.nanoTime() - started >= timeout.toNanos()))
-                                    cancel();
-                            } catch (RuntimeException failure) {
-                                cancel();
-                            }
-                        },
-                        1,
-                        10,
-                        TimeUnit.MILLISECONDS);
+        if (timeout.isZero() && signal == null) {
+            timer = null;
+        } else if (signal == null) {
+            timer = TIMER.schedule(this::cancel, timeoutNanos, TimeUnit.NANOSECONDS);
+        } else {
+            timer = TIMER.scheduleAtFixedRate(
+                    () -> {
+                        try {
+                            if (owner.isInterrupted()
+                                    || signal.getAsBoolean()
+                                    || (!timeout.isZero() && System.nanoTime() - started >= timeoutNanos)) cancel();
+                        } catch (RuntimeException failure) {
+                            cancel();
+                        }
+                    },
+                    1,
+                    10,
+                    TimeUnit.MILLISECONDS);
+        }
     }
     /**
      * Opens a context using facade settings.
@@ -107,6 +110,18 @@ public final class OperationContext implements AutoCloseable {
         }
         return remaining == Long.MAX_VALUE ? 0 : remaining;
     }
+    /**
+     * Returns whether any active operation scope on the calling thread has a deadline timer or cancellation signal.
+     *
+     * @return {@code true} when cancellation watching is active
+     */
+    public static boolean hasActiveTimer() {
+        for (OperationContext c = CURRENT.get(); c != null; c = c.parent) {
+            if (c.timer != null) return true;
+        }
+        return false;
+    }
+
     /**
      * Registers cancellation of a live driver operation. Callbacks must tolerate concurrent completion.
      *

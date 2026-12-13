@@ -16,15 +16,17 @@ import org.jetbrains.annotations.Range;
  * @param sorting requested order before unique identity fields are appended
  * @param limit maximum records returned, with zero selecting the adapter default
  * @param cursor opaque continuation token returned by the previous page
+ * @param offset zero-based number of matching records to skip before returning results
  */
 public record Query(
         @NotNull Predicate predicate,
         @NotNull List<String> projection,
         @NotNull List<Sort> sorting,
         @Range(from = 0, to = Integer.MAX_VALUE - 1) int limit,
-        @Nullable String cursor) {
+        @Nullable String cursor,
+        @Range(from = 0, to = Integer.MAX_VALUE - 1) int offset) {
     /**
-     * Creates a query without a continuation cursor.
+     * Creates a query without a continuation cursor or offset.
      *
      * @param predicate filter applied to each page
      * @param projection fields returned for each record
@@ -37,7 +39,25 @@ public record Query(
             @NotNull List<String> projection,
             @NotNull List<Sort> sorting,
             @Range(from = 0, to = Integer.MAX_VALUE - 1) int limit) {
-        this(predicate, projection, sorting, limit, null);
+        this(predicate, projection, sorting, limit, null, 0);
+    }
+
+    /**
+     * Creates a query without an offset.
+     *
+     * @param predicate filter applied to each page
+     * @param projection fields returned for each record, or empty for all fields
+     * @param sorting requested order before unique identity fields are appended
+     * @param limit maximum records returned, with zero selecting the adapter default
+     * @param cursor opaque continuation token returned by the previous page
+     */
+    public Query(
+            @NotNull Predicate predicate,
+            @NotNull List<String> projection,
+            @NotNull List<Sort> sorting,
+            @Range(from = 0, to = Integer.MAX_VALUE - 1) int limit,
+            @Nullable String cursor) {
+        this(predicate, projection, sorting, limit, cursor, 0);
     }
 
     /**
@@ -48,6 +68,7 @@ public record Query(
      * @param sorting requested order before unique identity fields are appended
      * @param limit maximum records returned, with zero selecting the adapter default
      * @param cursor opaque continuation token returned by the previous page
+     * @param offset zero-based number of matching records to skip
      */
     public Query {
         predicate = predicate == null ? Predicate.all() : predicate;
@@ -55,6 +76,10 @@ public record Query(
         sorting = sorting == null ? List.of() : List.copyOf(sorting);
         if (limit < 0 || limit == Integer.MAX_VALUE)
             throw new IllegalArgumentException("limit must be between 0 and Integer.MAX_VALUE - 1");
+        if (offset < 0 || offset == Integer.MAX_VALUE)
+            throw new IllegalArgumentException("offset must be between 0 and Integer.MAX_VALUE - 1");
+        if (offset > 0 && cursor != null)
+            throw new IllegalArgumentException("Cannot combine cursor and offset pagination");
     }
 
     /**
@@ -82,7 +107,17 @@ public record Query(
      * @return continued query
      */
     public Query withCursor(@Nullable String token) {
-        return new Query(predicate, projection, sorting, limit, token);
+        return new Query(predicate, projection, sorting, limit, token, 0);
+    }
+
+    /**
+     * Copies this query with an offset, clearing any cursor.
+     *
+     * @param value zero-based number of records to skip
+     * @return offset query
+     */
+    public Query withOffset(@Range(from = 0, to = Integer.MAX_VALUE - 1) int value) {
+        return new Query(predicate, projection, sorting, limit, null, value);
     }
 
     /** Configures a query request. */
@@ -92,6 +127,7 @@ public record Query(
         private final List<Sort> sorting = new ArrayList<>();
         private int limit;
         private String cursor;
+        private int offset;
 
         /** Creates a query builder with default options. */
         public Builder() {}
@@ -126,7 +162,7 @@ public record Query(
          * @return this builder
          */
         @SafeVarargs
-        public final Builder project(FieldRef<Record, ?> first, FieldRef<Record, ?>... rest) {
+        public final Builder project(FieldRef<?, ?> first, FieldRef<?, ?>... rest) {
             var fields = new ArrayList<String>();
             fields.add(first.name());
             for (var field : rest) fields.add(field.name());
@@ -168,12 +204,23 @@ public record Query(
         }
 
         /**
+         * Sets the zero-based number of matching records to skip.
+         *
+         * @param value number of records to skip
+         * @return this builder
+         */
+        public @NotNull Builder offset(final @Range(from = 0, to = Integer.MAX_VALUE - 1) int value) {
+            this.offset = value;
+            return this;
+        }
+
+        /**
          * Builds the immutable query request.
          *
          * @return query request
          */
         public @NotNull Query build() {
-            return new Query(predicate, projection, sorting, limit, cursor);
+            return new Query(predicate, projection, sorting, limit, cursor, offset);
         }
     }
 }

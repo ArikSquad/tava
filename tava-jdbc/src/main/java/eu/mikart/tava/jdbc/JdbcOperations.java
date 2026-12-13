@@ -1,34 +1,55 @@
 package eu.mikart.tava.jdbc;
 
 import eu.mikart.tava.spi.OperationContext;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
+import java.io.InputStream;
+import java.io.Reader;
+import java.math.BigDecimal;
+import java.net.URL;
+import java.sql.Array;
+import java.sql.Blob;
 import java.sql.CallableStatement;
+import java.sql.Clob;
 import java.sql.Connection;
+import java.sql.Date;
+import java.sql.NClob;
+import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
+import java.sql.Ref;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.RowId;
 import java.sql.SQLException;
+import java.sql.SQLWarning;
+import java.sql.SQLXML;
 import java.sql.Statement;
+import java.sql.Time;
+import java.sql.Timestamp;
+import java.util.Calendar;
 import java.util.concurrent.TimeUnit;
 
 final class JdbcOperations {
     private JdbcOperations() {}
 
     static Connection guard(Connection connection) {
-        return (Connection) Proxy.newProxyInstance(
-                Connection.class.getClassLoader(), new Class<?>[] {Connection.class}, (proxy, method, args) -> {
-                    try {
-                        Object result = method.invoke(connection, args);
-                        return result instanceof Statement statement ? guard(statement) : result;
-                    } catch (InvocationTargetException failure) {
-                        throw failure.getCause();
-                    }
-                });
+        if (connection instanceof GuardedConnection) return connection;
+        return new GuardedConnection(connection);
     }
 
-    private static Statement guard(Statement statement) throws SQLException {
-        AutoCloseable registration;
+    private static Statement wrap(Statement statement) throws SQLException {
+        if (!OperationContext.hasActiveTimer()) return statement;
+        if (statement instanceof PreparedStatement prepared && !(statement instanceof CallableStatement)) {
+            return new GuardedPreparedStatement(prepared, registerCancel(prepared));
+        }
+        if (statement instanceof CallableStatement) {
+            // Fall back to direct statement cancellation without altering callable-specific methods.
+            return statement;
+        }
+        return new GuardedStatement(statement, registerCancel(statement));
+    }
+
+    private static AutoCloseable registerCancel(Statement statement) throws SQLException {
         try {
-            registration = OperationContext.onCancel(() -> {
+            return OperationContext.onCancel(() -> {
                 try {
                     statement.cancel();
                 } catch (SQLException ignored) {
@@ -42,27 +63,615 @@ final class JdbcOperations {
             }
             throw failure;
         }
-        Class<?> type = statement instanceof CallableStatement
-                ? CallableStatement.class
-                : statement instanceof PreparedStatement ? PreparedStatement.class : Statement.class;
-        return (Statement) Proxy.newProxyInstance(
-                Statement.class.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) -> {
-                    if (method.getName().equals("close")) registration.close();
-                    if (method.getName().startsWith("execute")) {
-                        long remaining = OperationContext.remainingNanos();
-                        if (remaining > 0)
-                            statement.setQueryTimeout((int) Math.min(
-                                    Integer.MAX_VALUE,
-                                    Math.max(
-                                            1,
-                                            TimeUnit.NANOSECONDS.toSeconds(remaining)
-                                                    + (remaining % 1000000000L == 0 ? 0 : 1))));
-                    }
-                    try {
-                        return method.invoke(statement, args);
-                    } catch (InvocationTargetException failure) {
-                        throw failure.getCause();
-                    }
-                });
+    }
+
+    private static void applyRemainingTimeout(Statement statement) throws SQLException {
+        long remaining = OperationContext.remainingNanos();
+        if (remaining > 0) {
+            statement.setQueryTimeout((int) Math.min(
+                    Integer.MAX_VALUE,
+                    Math.max(
+                            1, TimeUnit.NANOSECONDS.toSeconds(remaining) + (remaining % 1_000_000_000L == 0 ? 0 : 1))));
+        }
+    }
+
+    private static void closeRegistration(AutoCloseable registration) throws SQLException {
+        if (registration == null) return;
+        try {
+            registration.close();
+        } catch (SQLException | RuntimeException failure) {
+            if (failure instanceof SQLException sql) throw sql;
+            if (failure instanceof RuntimeException runtime) throw runtime;
+        } catch (Exception failure) {
+            throw new SQLException("Failed to close statement cancellation hook", failure);
+        }
+    }
+
+    private static final class GuardedConnection extends DelegatingConnection {
+        GuardedConnection(Connection delegate) {
+            super(delegate);
+        }
+
+        @Override
+        public Statement createStatement() throws SQLException {
+            return wrap(delegate.createStatement());
+        }
+
+        @Override
+        public Statement createStatement(int resultSetType, int resultSetConcurrency) throws SQLException {
+            return wrap(delegate.createStatement(resultSetType, resultSetConcurrency));
+        }
+
+        @Override
+        public Statement createStatement(int resultSetType, int resultSetConcurrency, int resultSetHoldability)
+                throws SQLException {
+            return wrap(delegate.createStatement(resultSetType, resultSetConcurrency, resultSetHoldability));
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(String sql) throws SQLException {
+            return (PreparedStatement) wrap(delegate.prepareStatement(sql));
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
+            return (PreparedStatement) wrap(delegate.prepareStatement(sql, autoGeneratedKeys));
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException {
+            return (PreparedStatement) wrap(delegate.prepareStatement(sql, columnIndexes));
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException {
+            return (PreparedStatement) wrap(delegate.prepareStatement(sql, columnNames));
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency)
+                throws SQLException {
+            return (PreparedStatement) wrap(delegate.prepareStatement(sql, resultSetType, resultSetConcurrency));
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(
+                String sql, int resultSetType, int resultSetConcurrency, int resultSetHoldability) throws SQLException {
+            return (PreparedStatement)
+                    wrap(delegate.prepareStatement(sql, resultSetType, resultSetConcurrency, resultSetHoldability));
+        }
+    }
+
+    private static class GuardedStatement implements Statement {
+        final Statement delegate;
+        private final AutoCloseable registration;
+
+        GuardedStatement(Statement delegate, AutoCloseable registration) {
+            this.delegate = delegate;
+            this.registration = registration;
+        }
+
+        @Override
+        public void close() throws SQLException {
+            try {
+                closeRegistration(registration);
+            } finally {
+                delegate.close();
+            }
+        }
+
+        @Override
+        public ResultSet executeQuery(String sql) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.executeQuery(sql);
+        }
+
+        @Override
+        public int executeUpdate(String sql) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.executeUpdate(sql);
+        }
+
+        @Override
+        public boolean execute(String sql) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.execute(sql);
+        }
+
+        @Override
+        public int[] executeBatch() throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.executeBatch();
+        }
+
+        @Override
+        public int executeUpdate(String sql, int autoGeneratedKeys) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.executeUpdate(sql, autoGeneratedKeys);
+        }
+
+        @Override
+        public int executeUpdate(String sql, int[] columnIndexes) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.executeUpdate(sql, columnIndexes);
+        }
+
+        @Override
+        public int executeUpdate(String sql, String[] columnNames) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.executeUpdate(sql, columnNames);
+        }
+
+        @Override
+        public boolean execute(String sql, int autoGeneratedKeys) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.execute(sql, autoGeneratedKeys);
+        }
+
+        @Override
+        public boolean execute(String sql, int[] columnIndexes) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.execute(sql, columnIndexes);
+        }
+
+        @Override
+        public boolean execute(String sql, String[] columnNames) throws SQLException {
+            applyRemainingTimeout(delegate);
+            return delegate.execute(sql, columnNames);
+        }
+
+        @Override
+        public int getMaxFieldSize() throws SQLException {
+            return delegate.getMaxFieldSize();
+        }
+
+        @Override
+        public void setMaxFieldSize(int max) throws SQLException {
+            delegate.setMaxFieldSize(max);
+        }
+
+        @Override
+        public int getMaxRows() throws SQLException {
+            return delegate.getMaxRows();
+        }
+
+        @Override
+        public void setMaxRows(int max) throws SQLException {
+            delegate.setMaxRows(max);
+        }
+
+        @Override
+        public void setEscapeProcessing(boolean enable) throws SQLException {
+            delegate.setEscapeProcessing(enable);
+        }
+
+        @Override
+        public int getQueryTimeout() throws SQLException {
+            return delegate.getQueryTimeout();
+        }
+
+        @Override
+        public void setQueryTimeout(int seconds) throws SQLException {
+            delegate.setQueryTimeout(seconds);
+        }
+
+        @Override
+        public void cancel() throws SQLException {
+            delegate.cancel();
+        }
+
+        @Override
+        public SQLWarning getWarnings() throws SQLException {
+            return delegate.getWarnings();
+        }
+
+        @Override
+        public void clearWarnings() throws SQLException {
+            delegate.clearWarnings();
+        }
+
+        @Override
+        public void setCursorName(String name) throws SQLException {
+            delegate.setCursorName(name);
+        }
+
+        @Override
+        public ResultSet getResultSet() throws SQLException {
+            return delegate.getResultSet();
+        }
+
+        @Override
+        public int getUpdateCount() throws SQLException {
+            return delegate.getUpdateCount();
+        }
+
+        @Override
+        public boolean getMoreResults() throws SQLException {
+            return delegate.getMoreResults();
+        }
+
+        @Override
+        public void setFetchDirection(int direction) throws SQLException {
+            delegate.setFetchDirection(direction);
+        }
+
+        @Override
+        public int getFetchDirection() throws SQLException {
+            return delegate.getFetchDirection();
+        }
+
+        @Override
+        public void setFetchSize(int rows) throws SQLException {
+            delegate.setFetchSize(rows);
+        }
+
+        @Override
+        public int getFetchSize() throws SQLException {
+            return delegate.getFetchSize();
+        }
+
+        @Override
+        public int getResultSetConcurrency() throws SQLException {
+            return delegate.getResultSetConcurrency();
+        }
+
+        @Override
+        public int getResultSetType() throws SQLException {
+            return delegate.getResultSetType();
+        }
+
+        @Override
+        public void addBatch(String sql) throws SQLException {
+            delegate.addBatch(sql);
+        }
+
+        @Override
+        public void clearBatch() throws SQLException {
+            delegate.clearBatch();
+        }
+
+        @Override
+        public Connection getConnection() throws SQLException {
+            return delegate.getConnection();
+        }
+
+        @Override
+        public boolean getMoreResults(int current) throws SQLException {
+            return delegate.getMoreResults(current);
+        }
+
+        @Override
+        public ResultSet getGeneratedKeys() throws SQLException {
+            return delegate.getGeneratedKeys();
+        }
+
+        @Override
+        public int getResultSetHoldability() throws SQLException {
+            return delegate.getResultSetHoldability();
+        }
+
+        @Override
+        public boolean isClosed() throws SQLException {
+            return delegate.isClosed();
+        }
+
+        @Override
+        public void setPoolable(boolean poolable) throws SQLException {
+            delegate.setPoolable(poolable);
+        }
+
+        @Override
+        public boolean isPoolable() throws SQLException {
+            return delegate.isPoolable();
+        }
+
+        @Override
+        public void closeOnCompletion() throws SQLException {
+            delegate.closeOnCompletion();
+        }
+
+        @Override
+        public boolean isCloseOnCompletion() throws SQLException {
+            return delegate.isCloseOnCompletion();
+        }
+
+        @Override
+        public <T> T unwrap(Class<T> iface) throws SQLException {
+            if (iface.isInstance(this)) return iface.cast(this);
+            return delegate.unwrap(iface);
+        }
+
+        @Override
+        public boolean isWrapperFor(Class<?> iface) throws SQLException {
+            return iface.isInstance(this) || delegate.isWrapperFor(iface);
+        }
+    }
+
+    private static final class GuardedPreparedStatement extends GuardedStatement implements PreparedStatement {
+        private final PreparedStatement prepared;
+
+        GuardedPreparedStatement(PreparedStatement delegate, AutoCloseable registration) {
+            super(delegate, registration);
+            this.prepared = delegate;
+        }
+
+        @Override
+        public ResultSet executeQuery() throws SQLException {
+            applyRemainingTimeout(prepared);
+            return prepared.executeQuery();
+        }
+
+        @Override
+        public int executeUpdate() throws SQLException {
+            applyRemainingTimeout(prepared);
+            return prepared.executeUpdate();
+        }
+
+        @Override
+        public boolean execute() throws SQLException {
+            applyRemainingTimeout(prepared);
+            return prepared.execute();
+        }
+
+        @Override
+        public void setNull(int parameterIndex, int sqlType) throws SQLException {
+            prepared.setNull(parameterIndex, sqlType);
+        }
+
+        @Override
+        public void setBoolean(int parameterIndex, boolean x) throws SQLException {
+            prepared.setBoolean(parameterIndex, x);
+        }
+
+        @Override
+        public void setByte(int parameterIndex, byte x) throws SQLException {
+            prepared.setByte(parameterIndex, x);
+        }
+
+        @Override
+        public void setShort(int parameterIndex, short x) throws SQLException {
+            prepared.setShort(parameterIndex, x);
+        }
+
+        @Override
+        public void setInt(int parameterIndex, int x) throws SQLException {
+            prepared.setInt(parameterIndex, x);
+        }
+
+        @Override
+        public void setLong(int parameterIndex, long x) throws SQLException {
+            prepared.setLong(parameterIndex, x);
+        }
+
+        @Override
+        public void setFloat(int parameterIndex, float x) throws SQLException {
+            prepared.setFloat(parameterIndex, x);
+        }
+
+        @Override
+        public void setDouble(int parameterIndex, double x) throws SQLException {
+            prepared.setDouble(parameterIndex, x);
+        }
+
+        @Override
+        public void setBigDecimal(int parameterIndex, BigDecimal x) throws SQLException {
+            prepared.setBigDecimal(parameterIndex, x);
+        }
+
+        @Override
+        public void setString(int parameterIndex, String x) throws SQLException {
+            prepared.setString(parameterIndex, x);
+        }
+
+        @Override
+        public void setBytes(int parameterIndex, byte[] x) throws SQLException {
+            prepared.setBytes(parameterIndex, x);
+        }
+
+        @Override
+        public void setDate(int parameterIndex, Date x) throws SQLException {
+            prepared.setDate(parameterIndex, x);
+        }
+
+        @Override
+        public void setTime(int parameterIndex, Time x) throws SQLException {
+            prepared.setTime(parameterIndex, x);
+        }
+
+        @Override
+        public void setTimestamp(int parameterIndex, Timestamp x) throws SQLException {
+            prepared.setTimestamp(parameterIndex, x);
+        }
+
+        @Override
+        public void setAsciiStream(int parameterIndex, InputStream x, int length) throws SQLException {
+            prepared.setAsciiStream(parameterIndex, x, length);
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public void setUnicodeStream(int parameterIndex, InputStream x, int length) throws SQLException {
+            prepared.setUnicodeStream(parameterIndex, x, length);
+        }
+
+        @Override
+        public void setBinaryStream(int parameterIndex, InputStream x, int length) throws SQLException {
+            prepared.setBinaryStream(parameterIndex, x, length);
+        }
+
+        @Override
+        public void clearParameters() throws SQLException {
+            prepared.clearParameters();
+        }
+
+        @Override
+        public void setObject(int parameterIndex, Object x, int targetSqlType) throws SQLException {
+            prepared.setObject(parameterIndex, x, targetSqlType);
+        }
+
+        @Override
+        public void setObject(int parameterIndex, Object x) throws SQLException {
+            prepared.setObject(parameterIndex, x);
+        }
+
+        @Override
+        public void addBatch() throws SQLException {
+            prepared.addBatch();
+        }
+
+        @Override
+        public void setCharacterStream(int parameterIndex, Reader reader, int length) throws SQLException {
+            prepared.setCharacterStream(parameterIndex, reader, length);
+        }
+
+        @Override
+        public void setRef(int parameterIndex, Ref x) throws SQLException {
+            prepared.setRef(parameterIndex, x);
+        }
+
+        @Override
+        public void setBlob(int parameterIndex, Blob x) throws SQLException {
+            prepared.setBlob(parameterIndex, x);
+        }
+
+        @Override
+        public void setClob(int parameterIndex, Clob x) throws SQLException {
+            prepared.setClob(parameterIndex, x);
+        }
+
+        @Override
+        public void setArray(int parameterIndex, Array x) throws SQLException {
+            prepared.setArray(parameterIndex, x);
+        }
+
+        @Override
+        public ResultSetMetaData getMetaData() throws SQLException {
+            return prepared.getMetaData();
+        }
+
+        @Override
+        public void setDate(int parameterIndex, Date x, Calendar cal) throws SQLException {
+            prepared.setDate(parameterIndex, x, cal);
+        }
+
+        @Override
+        public void setTime(int parameterIndex, Time x, Calendar cal) throws SQLException {
+            prepared.setTime(parameterIndex, x, cal);
+        }
+
+        @Override
+        public void setTimestamp(int parameterIndex, Timestamp x, Calendar cal) throws SQLException {
+            prepared.setTimestamp(parameterIndex, x, cal);
+        }
+
+        @Override
+        public void setNull(int parameterIndex, int sqlType, String typeName) throws SQLException {
+            prepared.setNull(parameterIndex, sqlType, typeName);
+        }
+
+        @Override
+        public void setURL(int parameterIndex, URL x) throws SQLException {
+            prepared.setURL(parameterIndex, x);
+        }
+
+        @Override
+        public ParameterMetaData getParameterMetaData() throws SQLException {
+            return prepared.getParameterMetaData();
+        }
+
+        @Override
+        public void setRowId(int parameterIndex, RowId x) throws SQLException {
+            prepared.setRowId(parameterIndex, x);
+        }
+
+        @Override
+        public void setNString(int parameterIndex, String value) throws SQLException {
+            prepared.setNString(parameterIndex, value);
+        }
+
+        @Override
+        public void setNCharacterStream(int parameterIndex, Reader value, long length) throws SQLException {
+            prepared.setNCharacterStream(parameterIndex, value, length);
+        }
+
+        @Override
+        public void setNClob(int parameterIndex, NClob value) throws SQLException {
+            prepared.setNClob(parameterIndex, value);
+        }
+
+        @Override
+        public void setClob(int parameterIndex, Reader reader, long length) throws SQLException {
+            prepared.setClob(parameterIndex, reader, length);
+        }
+
+        @Override
+        public void setBlob(int parameterIndex, InputStream inputStream, long length) throws SQLException {
+            prepared.setBlob(parameterIndex, inputStream, length);
+        }
+
+        @Override
+        public void setNClob(int parameterIndex, Reader reader, long length) throws SQLException {
+            prepared.setNClob(parameterIndex, reader, length);
+        }
+
+        @Override
+        public void setSQLXML(int parameterIndex, SQLXML xmlObject) throws SQLException {
+            prepared.setSQLXML(parameterIndex, xmlObject);
+        }
+
+        @Override
+        public void setObject(int parameterIndex, Object x, int targetSqlType, int scaleOrLength) throws SQLException {
+            prepared.setObject(parameterIndex, x, targetSqlType, scaleOrLength);
+        }
+
+        @Override
+        public void setAsciiStream(int parameterIndex, InputStream x, long length) throws SQLException {
+            prepared.setAsciiStream(parameterIndex, x, length);
+        }
+
+        @Override
+        public void setBinaryStream(int parameterIndex, InputStream x, long length) throws SQLException {
+            prepared.setBinaryStream(parameterIndex, x, length);
+        }
+
+        @Override
+        public void setCharacterStream(int parameterIndex, Reader reader, long length) throws SQLException {
+            prepared.setCharacterStream(parameterIndex, reader, length);
+        }
+
+        @Override
+        public void setAsciiStream(int parameterIndex, InputStream x) throws SQLException {
+            prepared.setAsciiStream(parameterIndex, x);
+        }
+
+        @Override
+        public void setBinaryStream(int parameterIndex, InputStream x) throws SQLException {
+            prepared.setBinaryStream(parameterIndex, x);
+        }
+
+        @Override
+        public void setCharacterStream(int parameterIndex, Reader reader) throws SQLException {
+            prepared.setCharacterStream(parameterIndex, reader);
+        }
+
+        @Override
+        public void setNCharacterStream(int parameterIndex, Reader value) throws SQLException {
+            prepared.setNCharacterStream(parameterIndex, value);
+        }
+
+        @Override
+        public void setClob(int parameterIndex, Reader reader) throws SQLException {
+            prepared.setClob(parameterIndex, reader);
+        }
+
+        @Override
+        public void setBlob(int parameterIndex, InputStream inputStream) throws SQLException {
+            prepared.setBlob(parameterIndex, inputStream);
+        }
+
+        @Override
+        public void setNClob(int parameterIndex, Reader reader) throws SQLException {
+            prepared.setNClob(parameterIndex, reader);
+        }
     }
 }

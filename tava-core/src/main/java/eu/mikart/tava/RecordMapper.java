@@ -1,6 +1,7 @@
 package eu.mikart.tava;
 
 import eu.mikart.tava.data.EntityRecord;
+import eu.mikart.tava.query.Aggregation;
 import eu.mikart.tava.query.Mutation;
 import eu.mikart.tava.query.Predicate;
 import eu.mikart.tava.query.Query;
@@ -134,23 +135,44 @@ final class RecordMapper<T extends Record> {
         final Map<String, Mutation.Operation> operations = new LinkedHashMap<>();
         mutation.operations().forEach((name, operation) -> {
             final Component component = metadata.byName.get(name);
-            operations.put(
-                    name,
-                    new Mutation.Operation(
-                            operation.kind(),
-                            component == null ? operation.value() : encodeElement(component, operation.value())));
+            final Object encoded = component == null
+                    ? operation.value()
+                    : (operation.kind() == Mutation.Kind.MAX
+                                    || operation.kind() == Mutation.Kind.MIN
+                                    || operation.kind() == Mutation.Kind.SET_IF_NULL)
+                            ? encode(component, operation.value())
+                            : encodeElement(component, operation.value());
+            operations.put(name, new Mutation.Operation(operation.kind(), encoded));
         });
         return new Mutation(values, operations);
     }
 
     @NotNull
+    Aggregation write(final @NotNull Aggregation aggregation) {
+        List<Aggregation.Metric> mapped = aggregation.metrics().stream()
+                .map(metric -> metric.filter() == null
+                        ? metric
+                        : new Aggregation.Metric(
+                                metric.alias(), metric.operation(), metric.field(), write(metric.filter())))
+                .toList();
+        return new Aggregation(write(aggregation.predicate()), aggregation.groupBy(), mapped);
+    }
+
+    @NotNull
     Query write(final @NotNull Query query) {
-        return new Query(write(query.predicate()), query.projection(), query.sorting(), query.limit(), query.cursor());
+        return new Query(
+                write(query.predicate()),
+                query.projection(),
+                query.sorting(),
+                query.limit(),
+                query.cursor(),
+                query.offset());
     }
 
     @NotNull
     Predicate write(final @NotNull Predicate predicate) {
         if (predicate instanceof Predicate.All) return predicate;
+        if (predicate instanceof Predicate.Not not) return new Predicate.Not(write(not.predicate()));
         if (predicate instanceof Predicate.Junction junction) {
             final List<Predicate> predicates =
                     new ArrayList<>(junction.predicates().size());

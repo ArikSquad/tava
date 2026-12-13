@@ -20,6 +20,7 @@ import java.util.Optional;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Adapts driver failures at the portable API boundary while retaining native access.
@@ -57,6 +58,17 @@ public final class ExceptionTranslatingAdapter implements Adapter {
                 return call(() -> store.findOne(entity, predicate));
             }
 
+            @Override
+            public Optional<EntityRecord> findOne(String entity, Query query) {
+                return call(() -> store.findOne(entity, query));
+            }
+
+            @Override
+            public Optional<EntityRecord> findOne(
+                    String entity, Query query, @Nullable Class<? extends Record> sourceType) {
+                return call(() -> store.findOne(entity, query, sourceType));
+            }
+
             public NativeAccess nativeAccess() {
                 return store.nativeAccess();
             }
@@ -91,6 +103,11 @@ public final class ExceptionTranslatingAdapter implements Adapter {
             @Override
             public List<EntityRecord> querySql(String sql, List<?> parameters) {
                 return call(() -> store.querySql(sql, parameters));
+            }
+
+            @Override
+            public long executeSql(String sql, List<?> parameters) {
+                return call(() -> store.executeSql(sql, parameters));
             }
 
             public long count(String entity, Predicate predicate) {
@@ -139,6 +156,38 @@ public final class ExceptionTranslatingAdapter implements Adapter {
 
             public MutationResult upsert(String entity, Predicate identity, EntityRecord insert, Mutation update) {
                 return call(() -> store.upsert(entity, identity, insert, update));
+            }
+
+            @Override
+            public MutationResult upsert(
+                    String entity,
+                    Predicate identity,
+                    EntityRecord insert,
+                    Mutation update,
+                    @Nullable Predicate condition) {
+                return call(() -> store.upsert(entity, identity, insert, update, condition));
+            }
+
+            @Override
+            public Optional<EntityRecord> upsertReturning(
+                    String entity,
+                    Identity key,
+                    EntityRecord insert,
+                    Mutation update,
+                    @Nullable Predicate condition,
+                    List<String> returnColumns) {
+                return call(() -> store.upsertReturning(entity, key, insert, update, condition, returnColumns));
+            }
+
+            @Override
+            public List<MutationResult> insertIfAbsent(String entity, List<EntityRecord> records) {
+                return call(() -> store.insertIfAbsent(entity, records));
+            }
+
+            @Override
+            public List<MutationResult> upsert(
+                    String entity, List<Predicate> identities, List<EntityRecord> inserts, List<Mutation> updates) {
+                return call(() -> store.upsert(entity, identities, inserts, updates));
             }
         };
     }
@@ -235,6 +284,11 @@ public final class ExceptionTranslatingAdapter implements Adapter {
                         () -> adapter.transactions().transaction(transaction -> callback.apply(store(transaction))));
             }
         };
+    }
+
+    @Override
+    public <R> R session(boolean readOnly, Function<EntityStore, R> callback) {
+        return call(() -> adapter.session(readOnly, sessionStore -> callback.apply(store(sessionStore))));
     }
 
     /**

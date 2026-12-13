@@ -1,12 +1,17 @@
 package eu.mikart.tava.mysql;
 
 import eu.mikart.tava.jdbc.JdbcAdapter;
+import eu.mikart.tava.jdbc.JdbcProfile;
 import eu.mikart.tava.jdbc.StandardJdbcProfile;
+import eu.mikart.tava.query.Mutation;
 import eu.mikart.tava.schema.FieldDefinition;
 import eu.mikart.tava.schema.GeneratedValue;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import javax.sql.DataSource;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /** Factory methods for MySQL and MariaDB adapters. */
 public final class MySql {
@@ -103,6 +108,36 @@ public final class MySql {
         @Override
         public @NotNull String identityClause(final @NotNull FieldDefinition field) {
             return field.generated() == GeneratedValue.IDENTITY ? "AUTO_INCREMENT" : "";
+        }
+
+        @Override
+        public @NotNull String charsetClause(@NotNull String charset) {
+            return " CHARACTER SET " + charset;
+        }
+
+        @Override
+        public @NotNull String insertIfAbsentSql(@NotNull String entity, @NotNull List<String> fields) {
+            return "INSERT IGNORE" + insertPrefix(entity, fields).substring("INSERT".length());
+        }
+
+        @Override
+        public @Nullable JdbcProfile.StatementTemplate upsertSql(
+                @NotNull String entity,
+                @NotNull List<String> conflictKeys,
+                @NotNull List<String> insertFields,
+                @NotNull List<Object> insertValues,
+                @NotNull Mutation update,
+                @Nullable String conditionSql,
+                @NotNull List<Object> conditionParameters) {
+            if (conditionSql != null && !conditionSql.isBlank()) return null;
+            if (update.values().isEmpty() && update.operations().isEmpty()) {
+                return new StatementTemplate(insertIfAbsentSql(entity, insertFields), insertValues, false);
+            }
+            StringBuilder sql =
+                    new StringBuilder(insertPrefix(entity, insertFields)).append(" ON DUPLICATE KEY UPDATE ");
+            List<Object> params = new ArrayList<>(insertValues);
+            appendAssignments(entity, update, sql, params);
+            return new StatementTemplate(sql.toString(), params, true);
         }
     }
 }

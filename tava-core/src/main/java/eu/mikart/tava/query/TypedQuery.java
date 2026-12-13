@@ -35,6 +35,16 @@ public final class TypedQuery<R extends Record> {
     }
 
     /**
+     * Continues the same query at a zero-based offset.
+     *
+     * @param offset number of matching records to skip
+     * @return offset query
+     */
+    public TypedQuery<R> withOffset(int offset) {
+        return new TypedQuery<>(query.withOffset(offset));
+    }
+
+    /**
      * Creates a builder for the supplied record type.
      *
      * @param <R> owning record type
@@ -71,6 +81,25 @@ public final class TypedQuery<R extends Record> {
          */
         public Filter<R> or(Filter<R> other) {
             return new Filter<>(Predicate.or(predicate, other.predicate));
+        }
+
+        /**
+         * Negates this filter.
+         *
+         * @return negated filter
+         */
+        public Filter<R> not() {
+            return new Filter<>(Predicate.not(predicate));
+        }
+
+        /**
+         * Returns a filter that matches every record of the target type.
+         *
+         * @param <R> owning record type
+         * @return match-all filter
+         */
+        public static <R extends Record> Filter<R> all() {
+            return new Filter<>(Predicate.all());
         }
     }
 
@@ -135,6 +164,17 @@ public final class TypedQuery<R extends Record> {
          */
         public Builder<R> limit(int size) {
             builder.limit(size);
+            return this;
+        }
+
+        /**
+         * Sets the zero-based number of matching records to skip.
+         *
+         * @param offset number of records to skip
+         * @return this builder
+         */
+        public Builder<R> offset(int offset) {
+            builder.offset(offset);
             return this;
         }
 

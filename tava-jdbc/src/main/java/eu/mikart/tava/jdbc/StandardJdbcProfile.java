@@ -1,10 +1,17 @@
 package eu.mikart.tava.jdbc;
 
+import eu.mikart.tava.TavaException;
 import eu.mikart.tava.capability.Capabilities;
 import eu.mikart.tava.capability.Feature;
 import eu.mikart.tava.capability.SupportLevel;
+import eu.mikart.tava.query.Mutation;
 import eu.mikart.tava.schema.FieldDefinition;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /** Basic JDBC dialect profile configured by adapter modules. */
 public class StandardJdbcProfile implements JdbcProfile {
@@ -84,9 +91,11 @@ public class StandardJdbcProfile implements JdbcProfile {
                 .supported(
                         Feature.SCHEMA_ENFORCEMENT,
                         Feature.UNIQUE_CONSTRAINTS,
+                        Feature.FOREIGN_KEYS,
                         Feature.SECONDARY_INDEXES,
                         Feature.TRANSACTIONS,
                         Feature.CONDITIONAL_WRITES,
+                        Feature.AGGREGATION,
                         Feature.SORTING,
                         Feature.PAGINATION,
                         Feature.PROJECTION,
@@ -96,14 +105,114 @@ public class StandardJdbcProfile implements JdbcProfile {
                         Feature.BULK_READ,
                         Feature.BULK_WRITE,
                         Feature.ATOMIC_BULK_WRITE)
-                .set(
-                        Feature.FOREIGN_KEYS,
-                        SupportLevel.NATIVE_ONLY,
-                        "Declare foreign keys through native schema operations")
                 .set(Feature.JOINS, SupportLevel.NATIVE_ONLY, "Use native SQL joins")
-                .set(Feature.AGGREGATION, SupportLevel.NATIVE_ONLY, "Use native SQL aggregation")
                 .set(Feature.TTL, SupportLevel.NATIVE_ONLY, "Use native database facilities")
                 .set(Feature.FULL_TEXT, SupportLevel.NATIVE_ONLY, "Use native database facilities")
                 .build();
+    }
+
+    /**
+     * Builds an {@code INSERT INTO ... (...) VALUES (...)} SQL prefix for use by dialect upsert/insertIfAbsent hooks.
+     *
+     * @param entity table name
+     * @param fields ordered column names
+     * @return parameterized insert SQL
+     */
+    protected final @NotNull String insertPrefix(@NotNull String entity, @NotNull List<String> fields) {
+        return "INSERT INTO " + quote(entity) + " ("
+                + fields.stream().map(this::quote).collect(Collectors.joining(", ")) + ") VALUES ("
+                + String.join(", ", Collections.nCopies(fields.size(), "?")) + ")";
+    }
+
+    /**
+     * Builds a PostgreSQL/SQLite-compatible {@code ON CONFLICT (...) DO UPDATE/DO NOTHING [WHERE ...] [RETURNING ...]}
+     * statement template.
+     *
+     * @param entity table name
+     * @param conflictKeys conflict target columns
+     * @param insertFields ordered insert columns
+     * @param insertValues ordered insert values
+     * @param update conflict update mutation
+     * @param conditionSql optional table-qualified {@code WHERE} clause for {@code DO UPDATE}
+     * @param conditionParameters bound parameters for {@code conditionSql}
+     * @param returnColumns optional columns to include in {@code RETURNING}
+     * @return statement template
+     */
+    protected final @NotNull StatementTemplate onConflictUpsert(
+            @NotNull String entity,
+            @NotNull List<String> conflictKeys,
+            @NotNull List<String> insertFields,
+            @NotNull List<Object> insertValues,
+            @NotNull Mutation update,
+            @Nullable String conditionSql,
+            @NotNull List<Object> conditionParameters,
+            @NotNull List<String> returnColumns) {
+        StringBuilder sql = new StringBuilder(insertPrefix(entity, insertFields));
+        String target = conflictKeys.stream().map(this::quote).collect(Collectors.joining(", "));
+        List<Object> params = new ArrayList<>(insertValues);
+        boolean noChanges = update.values().isEmpty() && update.operations().isEmpty();
+        if (noChanges && returnColumns.isEmpty()) {
+            sql.append(" ON CONFLICT (").append(target).append(") DO NOTHING");
+        } else {
+            sql.append(" ON CONFLICT (").append(target).append(") DO UPDATE SET ");
+            if (noChanges) {
+                String firstKey = quote(conflictKeys.getFirst());
+                sql.append(firstKey).append(" = excluded.").append(firstKey);
+            } else {
+                appendAssignments(entity, update, sql, params);
+            }
+            if (conditionSql != null && !conditionSql.isBlank()) {
+                sql.append(" WHERE ").append(conditionSql);
+                params.addAll(conditionParameters);
+            }
+        }
+        if (!returnColumns.isEmpty()) {
+            String quotedTable = quote(entity);
+            sql.append(" RETURNING ")
+                    .append(returnColumns.stream()
+                            .map(column -> quotedTable + "." + quote(column))
+                            .collect(Collectors.joining(", ")));
+        }
+        return new StatementTemplate(sql.toString(), params, false);
+    }
+
+    /**
+     * Appends {@code SET} assignments for a {@link Mutation} to {@code sql} and collects bound parameters in order.
+     *
+     * @param entity table name
+     * @param mutation mutation to translate
+     * @param sql target SQL buffer
+     * @param parameters parameter accumulator
+     */
+    protected final void appendAssignments(
+            @NotNull String entity,
+            @NotNull Mutation mutation,
+            @NotNull StringBuilder sql,
+            @NotNull List<Object> parameters) {
+        String quotedTable = quote(entity);
+        List<String> assignments =
+                new ArrayList<>(mutation.values().size() + mutation.operations().size());
+        for (var entry : mutation.values().entrySet()) {
+            assignments.add(quote(entry.getKey()) + " = ?");
+            parameters.add(entry.getValue());
+        }
+        for (var entry : mutation.operations().entrySet()) {
+            String quotedField = quote(entry.getKey());
+            Mutation.Operation op = entry.getValue();
+            if (op.kind() == Mutation.Kind.INCREMENT) {
+                assignments.add(quotedField + " = " + quotedTable + "." + quotedField + " + ?");
+                parameters.add(op.value());
+                continue;
+            }
+            MutationExpression expr = expressionMutation(quotedTable, quotedField, op);
+            if (expr == null) expr = collectionMutation(quotedTable + "." + quotedField, op);
+            if (expr == null) {
+                throw new TavaException.Capability(
+                        name() + " does not support " + op.kind() + " database-side mutations");
+            }
+            assignments.add(quotedField + " = " + expr.sql());
+            parameters.addAll(expr.parameters());
+        }
+        sql.append(String.join(", ", assignments));
     }
 }

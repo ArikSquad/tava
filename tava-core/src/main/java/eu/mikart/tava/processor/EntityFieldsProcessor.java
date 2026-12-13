@@ -7,7 +7,6 @@ import java.util.Set;
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.RoundEnvironment;
 import javax.annotation.processing.SupportedAnnotationTypes;
-import javax.annotation.processing.SupportedSourceVersion;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.Modifier;
@@ -17,10 +16,14 @@ import javax.tools.Diagnostic;
 
 /** Generates typed field companions for records annotated with Tava's entity annotation. */
 @SupportedAnnotationTypes("eu.mikart.tava.schema.annotation.Entity")
-@SupportedSourceVersion(SourceVersion.RELEASE_21)
 public final class EntityFieldsProcessor extends AbstractProcessor {
     /** Creates a field companion processor. */
     public EntityFieldsProcessor() {}
+
+    @Override
+    public SourceVersion getSupportedSourceVersion() {
+        return SourceVersion.latestSupported();
+    }
 
     @Override
     public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment round) {
@@ -34,15 +37,17 @@ public final class EntityFieldsProcessor extends AbstractProcessor {
                                     Diagnostic.Kind.WARNING, "Field companions require a non-generic record", record);
                     continue;
                 }
-                if (!accessibleFromCompanion(record)) {
+                if (record.getQualifiedName().isEmpty()) {
                     processingEnv
                             .getMessager()
                             .printMessage(
                                     Diagnostic.Kind.NOTE,
-                                    "Use FieldRef.of for records inaccessible from a generated companion",
+                                    "Use FieldRef.of for local records inaccessible from a generated companion",
                                     record);
                     continue;
                 }
+                boolean accessible = accessibleFromCompanion(record);
+                String ownerType = accessible ? record.getQualifiedName().toString() : "java.lang.Record";
                 String packageName = processingEnv
                         .getElementUtils()
                         .getPackageOf(record)
@@ -81,7 +86,7 @@ public final class EntityFieldsProcessor extends AbstractProcessor {
                         var mapped = component.getAnnotation(Field.class);
                         String storageName = mapped == null || mapped.value().isBlank() ? fieldName : mapped.value();
                         writer.write("/** Storage field for " + fieldName + ". */\n");
-                        writer.write("public static final eu.mikart.tava.query.FieldRef<" + record.getQualifiedName()
+                        writer.write("public static final eu.mikart.tava.query.FieldRef<" + ownerType
                                 + ", " + javaType + "> "
                                 + fieldName + " = new eu.mikart.tava.query.FieldRef<>(\"" + escape(storageName)
                                 + "\", (Class) " + erased + ".class);\n");
