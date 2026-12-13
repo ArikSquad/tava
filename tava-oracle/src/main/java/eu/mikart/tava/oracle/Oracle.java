@@ -3,6 +3,7 @@ package eu.mikart.tava.oracle;
 import eu.mikart.tava.jdbc.JdbcAdapter;
 import eu.mikart.tava.jdbc.JdbcProfile;
 import eu.mikart.tava.jdbc.StandardJdbcProfile;
+import eu.mikart.tava.query.Sort;
 import eu.mikart.tava.schema.FieldDefinition;
 import eu.mikart.tava.schema.GeneratedValue;
 import java.sql.Connection;
@@ -120,6 +121,13 @@ public final class Oracle {
         @Override
         public @NotNull String defaultPaginationOrder() {
             return " ORDER BY 1";
+        }
+
+        @Override
+        public @NotNull String orderBy(
+                @NotNull String quotedField, @NotNull Sort.Direction direction, boolean nullable) {
+            if (!nullable) return quotedField + " " + direction;
+            return quotedField + " " + direction + (direction == Sort.Direction.ASC ? " NULLS FIRST" : " NULLS LAST");
         }
     }
 }

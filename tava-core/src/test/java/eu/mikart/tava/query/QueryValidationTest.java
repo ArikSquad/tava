@@ -3,9 +3,11 @@ package eu.mikart.tava.query;
 import static org.junit.jupiter.api.Assertions.*;
 
 import eu.mikart.tava.TavaException;
+import eu.mikart.tava.data.MutationResult;
 import eu.mikart.tava.data.Page;
 import eu.mikart.tava.schema.annotation.Field;
 import eu.mikart.tava.spi.KeysetCursor;
+import eu.mikart.tava.spi.KeysetPagination;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.Timestamp;
@@ -313,6 +315,100 @@ class QueryValidationTest {
                 .build();
         assertEquals(List.of("score", "name"), query.projection());
         assertEquals(List.of(Sort.desc("score"), Sort.asc("name")), query.sorting());
+
+        assertEquals(Predicate.startsWith("name", "A"), name.startsWith("A").predicate());
+        assertEquals(Predicate.contains("name", "A"), name.contains("A").predicate());
+        assertEquals(
+                Predicate.eqIgnoreCase("name", "ada"), name.eqIgnoreCase("ada").predicate());
+        assertEquals(
+                Predicate.startsWithIgnoreCase("name", "a"),
+                name.startsWithIgnoreCase("a").predicate());
+        assertEquals(
+                Predicate.containsIgnoreCase("name", "d"),
+                name.containsIgnoreCase("d").predicate());
+        assertEquals(Predicate.not(Predicate.eq("score", 3)), score.eq(3).not().predicate());
+        assertEquals(Predicate.all(), TypedQuery.Filter.<MappedFields>all().predicate());
+
+        FieldRef<MappedFields, String> typedName = FieldRef.of(MappedFields.class, "name", String.class);
+        assertEquals(Predicate.eq("display_name", "Ada"), Predicate.eq(typedName, "Ada"));
+        assertEquals(Predicate.eqIgnoreCase("display_name", "ada"), Predicate.eqIgnoreCase(typedName, "ada"));
+        assertEquals(
+                Predicate.startsWithIgnoreCase("display_name", "a"), Predicate.startsWithIgnoreCase(typedName, "a"));
+        assertEquals(Predicate.containsIgnoreCase("display_name", "d"), Predicate.containsIgnoreCase(typedName, "d"));
+        assertEquals(
+                "Z",
+                Mutation.builder()
+                        .max(typedName, "Z")
+                        .build()
+                        .operations()
+                        .get("display_name")
+                        .value());
+        assertEquals(
+                "A",
+                Mutation.builder()
+                        .min(typedName, "A")
+                        .build()
+                        .operations()
+                        .get("display_name")
+                        .value());
+        assertEquals(
+                "fallback",
+                Mutation.builder()
+                        .setIfNull(typedName, "fallback")
+                        .build()
+                        .operations()
+                        .get("display_name")
+                        .value());
+
+        Query offsetQuery = Query.builder().limit(10).offset(20).build();
+        assertEquals(20, offsetQuery.offset());
+        assertEquals(30, offsetQuery.withOffset(30).offset());
+        assertThrows(
+                IllegalArgumentException.class, () -> Query.builder().offset(-1).build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> Query.builder().offset(5).cursor("abc").build());
+
+        var typedQuery =
+                TypedQuery.builder(MappedFields.class).limit(5).offset(10).build();
+        assertEquals(10, typedQuery.untyped().offset());
+        assertEquals(15, typedQuery.withOffset(15).untyped().offset());
+
+        var typedAgg = TypedAggregation.builder(MappedFields.class)
+                .where(TypedQuery.Filter.all())
+                .groupBy(typedName)
+                .count("total")
+                .countWhere(
+                        "high",
+                        FieldRef.of(MappedFields.class, "score", Integer.class).gte(10))
+                .sum("sumScore", FieldRef.of(MappedFields.class, "score", Integer.class))
+                .sumWhere(
+                        "highSum",
+                        FieldRef.of(MappedFields.class, "score", Integer.class),
+                        FieldRef.of(MappedFields.class, "score", Integer.class).gte(10))
+                .avg("avgScore", FieldRef.of(MappedFields.class, "score", Integer.class))
+                .min("minScore", FieldRef.of(MappedFields.class, "score", Integer.class))
+                .max("maxScore", FieldRef.of(MappedFields.class, "score", Integer.class))
+                .build();
+        assertEquals(7, typedAgg.untyped().metrics().size());
+        assertNotNull(typedAgg.untyped().metrics().get(1).filter());
+
+        assertTrue(MutationResult.changed(1, MutationResult.Outcome.DELETED).deleted());
+        assertTrue(new MutationResult(1, 0, 0, MutationResult.Outcome.UNCHANGED).unchanged());
+
+        Predicate afterNonNull = KeysetPagination.after(
+                List.of(Sort.desc("score"), Sort.asc("id")), List.of(10, "a"), Set.of("score", "id"));
+        assertEquals(
+                Predicate.or(
+                        Predicate.and(Predicate.lt("score", 10)),
+                        Predicate.and(Predicate.eq("score", 10), Predicate.gt("id", "a"))),
+                afterNonNull);
+
+        Query notQuery = Query.builder()
+                .where(Predicate.not(Predicate.eq("active", false)))
+                .build();
+        String notToken = KeysetCursor.encode("adapter:entity", notQuery, List.of(Sort.asc("id")), List.of("a"));
+        assertEquals(List.of("a"), KeysetCursor.decode(notToken, "adapter:entity", notQuery, List.of(Sort.asc("id"))));
     }
 
     record MappedFields(@Field("display_name") String name, int score) {}

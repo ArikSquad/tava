@@ -11,6 +11,7 @@ import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.QueryDiagnostics;
 import java.util.List;
 import java.util.Optional;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Forwards entity operations, including adapter-specific result and batch behavior. The default single-record lookup
@@ -69,6 +70,11 @@ public abstract class ForwardingEntityStore implements EntityStore {
     @Override
     public List<EntityRecord> querySql(String sql, List<?> parameters) {
         return delegate().querySql(sql, parameters);
+    }
+
+    @Override
+    public long executeSql(String sql, List<?> parameters) {
+        return delegate().executeSql(sql, parameters);
     }
 
     @Override
@@ -187,5 +193,33 @@ public abstract class ForwardingEntityStore implements EntityStore {
     @Override
     public MutationResult upsert(String entity, Predicate identity, EntityRecord insert, Mutation update) {
         return delegate().upsert(entity, identity, insert, update);
+    }
+
+    @Override
+    public MutationResult upsert(
+            String entity, Predicate identity, EntityRecord insert, Mutation update, @Nullable Predicate condition) {
+        return delegate().upsert(entity, identity, insert, update, condition);
+    }
+
+    @Override
+    public Optional<EntityRecord> upsertReturning(
+            String entity,
+            Identity key,
+            EntityRecord insert,
+            Mutation update,
+            @Nullable Predicate condition,
+            List<String> returnColumns) {
+        return delegate().upsertReturning(entity, key, insert, update, condition, returnColumns);
+    }
+
+    @Override
+    public List<MutationResult> insertIfAbsent(String entity, List<EntityRecord> records) {
+        return delegate().insertIfAbsent(entity, records);
+    }
+
+    @Override
+    public List<MutationResult> upsert(
+            String entity, List<Predicate> identities, List<EntityRecord> inserts, List<Mutation> updates) {
+        return delegate().upsert(entity, identities, inserts, updates);
     }
 }

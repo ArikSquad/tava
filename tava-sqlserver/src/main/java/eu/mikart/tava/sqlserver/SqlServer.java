@@ -2,11 +2,14 @@ package eu.mikart.tava.sqlserver;
 
 import eu.mikart.tava.jdbc.JdbcAdapter;
 import eu.mikart.tava.jdbc.StandardJdbcProfile;
+import eu.mikart.tava.query.Mutation;
 import eu.mikart.tava.schema.FieldDefinition;
 import eu.mikart.tava.schema.GeneratedValue;
+import java.util.List;
 import java.util.Objects;
 import javax.sql.DataSource;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.Range;
 
 /** Factory methods for Microsoft SQL Server adapters. */
@@ -98,6 +101,23 @@ public final class SqlServer {
         public @NotNull String renameField(@NotNull String entity, @NotNull String from, @NotNull String to) {
             return "EXEC sp_rename " + unicodeLiteral(quote(entity) + "." + quote(from)) + ", " + renameTarget(to)
                     + ", 'COLUMN'";
+        }
+
+        @Override
+        public @Nullable MutationExpression expressionMutation(
+                @NotNull String quotedTable, @NotNull String quotedField, @NotNull Mutation.Operation operation) {
+            String qualified = quotedTable + "." + quotedField;
+            return switch (operation.kind()) {
+                case MAX ->
+                    new MutationExpression(
+                            "CASE WHEN " + qualified + " > ? THEN " + qualified + " ELSE ? END",
+                            List.of(operation.value(), operation.value()));
+                case MIN ->
+                    new MutationExpression(
+                            "CASE WHEN " + qualified + " < ? THEN " + qualified + " ELSE ? END",
+                            List.of(operation.value(), operation.value()));
+                default -> super.expressionMutation(quotedTable, quotedField, operation);
+            };
         }
 
         private String renameTarget(String identifier) {

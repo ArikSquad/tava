@@ -6,9 +6,26 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 /** A portable expression used to filter records. */
-public sealed interface Predicate permits Predicate.All, Predicate.Comparison, Predicate.Junction {
+public sealed interface Predicate permits Predicate.All, Predicate.Comparison, Predicate.Junction, Predicate.Not {
     /** Predicate that matches every record. */
     record All() implements Predicate {}
+
+    /**
+     * Negates a child predicate.
+     *
+     * @param predicate predicate to negate
+     */
+    record Not(@NotNull Predicate predicate) implements Predicate {
+        /**
+         * Creates a negated predicate.
+         *
+         * @param predicate predicate to negate
+         * @throws NullPointerException if {@code predicate} is {@code null}
+         */
+        public Not {
+            if (predicate == null) throw new NullPointerException("predicate is required");
+        }
+    }
 
     /**
      * Comparison between a field and a value.
@@ -78,6 +95,12 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
         CONTAINS,
         /** String field begins with the supplied value. */
         STARTS_WITH,
+        /** String field equals the comparison value, ignoring ASCII/locale case according to the adapter. */
+        EQ_IGNORE_CASE,
+        /** String field contains the supplied substring, ignoring case according to the adapter. */
+        CONTAINS_IGNORE_CASE,
+        /** String field begins with the supplied prefix, ignoring case according to the adapter. */
+        STARTS_WITH_IGNORE_CASE,
         /** Field is {@code null} or absent. */
         IS_NULL,
         /** Field is non-null and present. */
@@ -105,6 +128,16 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
     }
 
     /**
+     * Creates a predicate that negates another predicate.
+     *
+     * @param predicate predicate to negate
+     * @return negated predicate
+     */
+    static @NotNull Predicate not(final @NotNull Predicate predicate) {
+        return new Not(predicate);
+    }
+
+    /**
      * Creates a typed equality predicate.
      *
      * @param <T> value type associated with the field
@@ -112,7 +145,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value comparison value, which may be {@code null}
      * @return equality predicate
      */
-    static <T> @NotNull Predicate eq(final @NotNull FieldRef<Record, T> field, final @Nullable T value) {
+    static <T> @NotNull Predicate eq(final @NotNull FieldRef<?, T> field, final @Nullable T value) {
         return eq(field.name(), value);
     }
 
@@ -254,6 +287,74 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
         return new Junction(false, List.of(predicates));
     }
     /**
+     * Creates a predicate that tests whether a string field equals a value ignoring case.
+     *
+     * @param field field name
+     * @param value comparison value, which may be {@code null}
+     * @return case-insensitive equality predicate
+     */
+    static @NotNull Predicate eqIgnoreCase(final @NotNull String field, final @Nullable String value) {
+        return new Comparison(field, Operator.EQ_IGNORE_CASE, value);
+    }
+
+    /**
+     * Creates a typed case-insensitive equality predicate.
+     *
+     * @param field typed string field reference
+     * @param value comparison value, which may be {@code null}
+     * @return case-insensitive equality predicate
+     */
+    static @NotNull Predicate eqIgnoreCase(final @NotNull FieldRef<?, String> field, final @Nullable String value) {
+        return eqIgnoreCase(field.name(), value);
+    }
+
+    /**
+     * Creates a predicate that tests whether a string field contains a substring ignoring case.
+     *
+     * @param field field name
+     * @param value substring to match
+     * @return case-insensitive contains predicate
+     */
+    static @NotNull Predicate containsIgnoreCase(final @NotNull String field, final @NotNull String value) {
+        return new Comparison(field, Operator.CONTAINS_IGNORE_CASE, value);
+    }
+
+    /**
+     * Creates a typed case-insensitive substring predicate.
+     *
+     * @param field typed string field reference
+     * @param value substring to match
+     * @return case-insensitive contains predicate
+     */
+    static @NotNull Predicate containsIgnoreCase(
+            final @NotNull FieldRef<?, String> field, final @NotNull String value) {
+        return containsIgnoreCase(field.name(), value);
+    }
+
+    /**
+     * Creates a predicate that tests whether a string field begins with a prefix ignoring case.
+     *
+     * @param field field name
+     * @param value prefix to match
+     * @return case-insensitive prefix predicate
+     */
+    static @NotNull Predicate startsWithIgnoreCase(final @NotNull String field, final @NotNull String value) {
+        return new Comparison(field, Operator.STARTS_WITH_IGNORE_CASE, value);
+    }
+
+    /**
+     * Creates a typed case-insensitive prefix predicate.
+     *
+     * @param field typed string field reference
+     * @param value prefix to match
+     * @return case-insensitive prefix predicate
+     */
+    static @NotNull Predicate startsWithIgnoreCase(
+            final @NotNull FieldRef<?, String> field, final @NotNull String value) {
+        return startsWithIgnoreCase(field.name(), value);
+    }
+
+    /**
      * Creates a typed comparison using the adapter's field semantics.
      *
      * @param <T> field value type
@@ -261,7 +362,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value comparison value
      * @return comparison predicate
      */
-    static <T> Predicate ne(FieldRef<Record, T> field, T value) {
+    static <T> Predicate ne(FieldRef<?, T> field, T value) {
         return ne(field.name(), value);
     }
 
@@ -273,7 +374,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value comparison value
      * @return comparison predicate
      */
-    static <T> Predicate lt(FieldRef<Record, T> field, T value) {
+    static <T> Predicate lt(FieldRef<?, T> field, T value) {
         return lt(field.name(), value);
     }
 
@@ -285,7 +386,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value comparison value
      * @return comparison predicate
      */
-    static <T> Predicate lte(FieldRef<Record, T> field, T value) {
+    static <T> Predicate lte(FieldRef<?, T> field, T value) {
         return lte(field.name(), value);
     }
 
@@ -297,7 +398,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value comparison value
      * @return comparison predicate
      */
-    static <T> Predicate gt(FieldRef<Record, T> field, T value) {
+    static <T> Predicate gt(FieldRef<?, T> field, T value) {
         return gt(field.name(), value);
     }
 
@@ -309,7 +410,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value comparison value
      * @return comparison predicate
      */
-    static <T> Predicate gte(FieldRef<Record, T> field, T value) {
+    static <T> Predicate gte(FieldRef<?, T> field, T value) {
         return gte(field.name(), value);
     }
 
@@ -319,7 +420,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param field field reference
      * @return null-check predicate
      */
-    static Predicate isNull(FieldRef<Record, ?> field) {
+    static Predicate isNull(FieldRef<?, ?> field) {
         return isNull(field.name());
     }
 
@@ -329,7 +430,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param field field reference
      * @return null-check predicate
      */
-    static Predicate isNotNull(FieldRef<Record, ?> field) {
+    static Predicate isNotNull(FieldRef<?, ?> field) {
         return isNotNull(field.name());
     }
 
@@ -341,7 +442,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param values values to match
      * @return membership predicate
      */
-    static <T> Predicate in(FieldRef<Record, T> field, Collection<? extends T> values) {
+    static <T> Predicate in(FieldRef<?, T> field, Collection<? extends T> values) {
         return in(field.name(), values);
     }
 
@@ -352,7 +453,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value prefix
      * @return prefix predicate
      */
-    static Predicate startsWith(FieldRef<Record, String> field, String value) {
+    static Predicate startsWith(FieldRef<?, String> field, String value) {
         return startsWith(field.name(), value);
     }
 
@@ -363,7 +464,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value substring
      * @return contains predicate
      */
-    static Predicate contains(FieldRef<Record, String> field, String value) {
+    static Predicate contains(FieldRef<?, String> field, String value) {
         return contains(field.name(), value);
     }
 
@@ -375,7 +476,7 @@ public sealed interface Predicate permits Predicate.All, Predicate.Comparison, P
      * @param value element to find
      * @return contains predicate
      */
-    static <E> Predicate contains(FieldRef<Record, ? extends Collection<E>> field, E value) {
+    static <E> Predicate contains(FieldRef<?, ? extends Collection<E>> field, E value) {
         return contains(field.name(), value);
     }
 }

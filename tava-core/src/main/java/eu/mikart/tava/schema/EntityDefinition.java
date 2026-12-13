@@ -4,6 +4,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Immutable schema definition for one entity.
@@ -18,6 +19,15 @@ public record EntityDefinition(
         @NotNull List<FieldDefinition> fields,
         @NotNull List<IndexDefinition> indexes,
         @NotNull Map<String, Object> settings) {
+    /** Setting key for declared foreign-key constraints. */
+    public static final String SETTING_FOREIGN_KEYS = "schema.foreignKeys";
+
+    /** Setting key for declared check constraints. */
+    public static final String SETTING_CHECKS = "schema.checks";
+
+    /** Setting key for dialect-specific table options appended to {@code CREATE TABLE}. */
+    public static final String SETTING_TABLE_OPTIONS = "schema.tableOptions";
+
     /**
      * Creates an entity definition and validates its field names.
      *
@@ -52,5 +62,43 @@ public record EntityDefinition(
                 .filter(field -> field.name().equals(name))
                 .findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Unknown field " + name + " in " + this.name));
+    }
+
+    /**
+     * Returns declared foreign-key constraints on this entity.
+     *
+     * @return immutable list of foreign-key definitions
+     */
+    public @NotNull List<ForeignKeyDefinition> foreignKeys() {
+        Object raw = settings.get(SETTING_FOREIGN_KEYS);
+        if (!(raw instanceof List<?> list)) return List.of();
+        return list.stream()
+                .filter(Map.class::isInstance)
+                .map(item -> ForeignKeyDefinition.fromSettings((Map<?, ?>) item))
+                .toList();
+    }
+
+    /**
+     * Returns declared check constraints on this entity.
+     *
+     * @return immutable list of check constraint definitions
+     */
+    public @NotNull List<CheckDefinition> checks() {
+        Object raw = settings.get(SETTING_CHECKS);
+        if (!(raw instanceof List<?> list)) return List.of();
+        return list.stream()
+                .filter(Map.class::isInstance)
+                .map(item -> CheckDefinition.fromSettings((Map<?, ?>) item))
+                .toList();
+    }
+
+    /**
+     * Returns the declared table options SQL fragment, or {@code null} if unspecified.
+     *
+     * @return table options fragment, or {@code null}
+     */
+    public @Nullable String tableOptions() {
+        Object raw = settings.get(SETTING_TABLE_OPTIONS);
+        return raw == null ? null : raw.toString();
     }
 }

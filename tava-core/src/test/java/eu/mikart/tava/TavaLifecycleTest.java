@@ -109,6 +109,37 @@ class TavaLifecycleTest {
         assertThrows(IllegalStateException.class, plan::apply);
     }
 
+    @Test
+    void sessionAndReadOnlyPinScopeAndRejectWritesInReadOnly() throws Exception {
+        try (Tava tava = Tava.open(new NoCloseAdapter())) {
+            record Item(@Identity int id) {}
+            tava.session(session -> {
+                assertTrue(session.entityHandle("items", Item.class).findById(1).isEmpty());
+                session.entityHandle("items", Item.class).insert(new Item(1));
+                assertThrows(TavaException.Capability.class, () -> session.transaction(tx -> null));
+                assertThrows(TavaException.Capability.class, () -> session.session(inner -> null));
+                return null;
+            });
+            tava.readOnly(ro -> {
+                assertTrue(ro.entityHandle("items", Item.class).findById(1).isEmpty());
+                assertThrows(
+                        TavaException.Capability.class,
+                        () -> ro.entityHandle("items", Item.class).insert(new Item(2)));
+                assertThrows(
+                        TavaException.Capability.class,
+                        () -> ro.records("items").delete(Predicate.all()));
+                assertThrows(TavaException.Capability.class, () -> ro.transaction(tx -> null));
+                return null;
+            });
+            assertNull(tava.readOnlyAsync(ro -> ro.records("items").find(Query.all()))
+                    .get(5, TimeUnit.SECONDS)
+                    .nextCursor());
+            assertNull(tava.sessionAsync(s -> s.records("items").find(Query.all()))
+                    .get(5, TimeUnit.SECONDS)
+                    .nextCursor());
+        }
+    }
+
     private static class NoCloseAdapter implements Adapter {
         private final EntityStore store = new EntityStore() {
             @Override

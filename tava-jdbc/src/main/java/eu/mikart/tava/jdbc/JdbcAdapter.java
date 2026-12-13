@@ -8,17 +8,22 @@ import eu.mikart.tava.data.EntityRecord;
 import eu.mikart.tava.data.Identity;
 import eu.mikart.tava.data.MutationResult;
 import eu.mikart.tava.data.Page;
+import eu.mikart.tava.query.Aggregation;
 import eu.mikart.tava.query.Mutation;
 import eu.mikart.tava.query.Predicate;
 import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.QueryDiagnostics;
 import eu.mikart.tava.query.Sort;
+import eu.mikart.tava.schema.CheckDefinition;
 import eu.mikart.tava.schema.EntityDefinition;
 import eu.mikart.tava.schema.FieldDefinition;
 import eu.mikart.tava.schema.FieldType;
+import eu.mikart.tava.schema.ForeignKeyDefinition;
 import eu.mikart.tava.schema.GeneratedValue;
 import eu.mikart.tava.schema.IndexDefinition;
 import eu.mikart.tava.schema.LogicalType;
+import eu.mikart.tava.schema.RecordSchemas;
+import eu.mikart.tava.schema.ReferentialAction;
 import eu.mikart.tava.schema.Schema;
 import eu.mikart.tava.schema.SchemaRenames;
 import eu.mikart.tava.schema.plan.ApplyOptions;
@@ -62,8 +67,10 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -74,8 +81,14 @@ import org.jetbrains.annotations.Nullable;
 /** JDBC-backed implementation of the adapter SPI. */
 public final class JdbcAdapter implements Adapter {
     private static final @RegExp String SAFE_NATIVE_TYPE_PATTERN = "[A-Za-z0-9_(), .]+";
+    private static final @RegExp String SAFE_IDENTIFIER_TOKEN = "[A-Za-z0-9_.-]+";
+    private static final Pattern DDL_PREFIX_PATTERN =
+            Pattern.compile("^\\s*(?:CREATE|ALTER|DROP|TRUNCATE|RENAME)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern SQLSERVER_NOW_DEFAULT_PATTERN =
             Pattern.compile("\\b(?:GETDATE|GETUTCDATE|SYSDATETIME|SYSUTCDATETIME|SYSDATETIMEOFFSET)\\s*\\(");
+
+    private record TableMeta(
+            List<String> primaryKeys, List<String> columns, Set<String> notNullColumns, Set<String> generatedColumns) {}
 
     /** Supplies connections for individual operations and transactions. */
     @FunctionalInterface
@@ -95,6 +108,7 @@ public final class JdbcAdapter implements Adapter {
     private final Runnable closeAction;
     private final JdbcStore store = new JdbcStore();
     private final JdbcSchemas schemas = new JdbcSchemas();
+    private final ConcurrentHashMap<String, TableMeta> tableCache = new ConcurrentHashMap<>();
 
     /**
      * Creates an adapter using a connection provider that remains externally managed.
@@ -174,12 +188,42 @@ public final class JdbcAdapter implements Adapter {
         };
     }
 
+    @Override
+    public <R> R session(boolean readOnly, @NotNull Function<EntityStore, R> callback) {
+        try (Connection connection = StatementCache.wrap(connections.open(), profile.statementCacheSize())) {
+            boolean previousReadOnly = false;
+            boolean changedReadOnly = false;
+            if (readOnly) {
+                try {
+                    previousReadOnly = connection.isReadOnly();
+                    if (!previousReadOnly) {
+                        connection.setReadOnly(true);
+                        changedReadOnly = true;
+                    }
+                } catch (SQLException ignored) {
+                }
+            }
+            try {
+                return callback.apply(new JdbcStore(connection, false));
+            } finally {
+                if (changedReadOnly) {
+                    try {
+                        connection.setReadOnly(previousReadOnly);
+                    } catch (SQLException ignored) {
+                    }
+                }
+            }
+        } catch (SQLException failure) {
+            throw data("Run session", failure);
+        }
+    }
+
     private <R> R inTransaction(Function<JdbcStore, R> callback) {
-        try (Connection connection = connections.open()) {
+        try (Connection connection = StatementCache.wrap(connections.open(), profile.statementCacheSize())) {
             boolean autoCommit = connection.getAutoCommit();
             connection.setAutoCommit(false);
             try {
-                R result = callback.apply(new JdbcStore(connection));
+                R result = callback.apply(new JdbcStore(connection, true));
                 connection.commit();
                 return result;
             } catch (SQLException | RuntimeException | Error failure) {
@@ -207,8 +251,9 @@ public final class JdbcAdapter implements Adapter {
             @Override
             @SuppressWarnings("deprecation")
             public <T> @NotNull T nativeHandle(final @NotNull Class<T> type) {
-                if (store.transaction != null)
-                    throw new TavaException.Capability("Use a native callback to access the transaction connection");
+                if (store.pinned != null)
+                    throw new TavaException.Capability(
+                            "Use a native callback to access the pinned session or transaction connection");
                 if (type != Connection.class) throw new IllegalArgumentException("JDBC adapter exposes Connection");
                 try {
                     return type.cast(connections.open());
@@ -239,18 +284,21 @@ public final class JdbcAdapter implements Adapter {
     }
 
     private final class JdbcStore implements EntityStore {
-        private final Connection transaction;
+        private final Connection pinned;
+        private final boolean inTransaction;
 
         JdbcStore() {
-            this.transaction = null;
+            this.pinned = null;
+            this.inTransaction = false;
         }
 
-        JdbcStore(Connection transaction) {
-            this.transaction = transaction;
+        JdbcStore(Connection pinned, boolean inTransaction) {
+            this.pinned = pinned;
+            this.inTransaction = inTransaction;
         }
 
         private Lease lease() throws SQLException {
-            return transaction == null ? new Lease(connections.open(), true) : new Lease(transaction, false);
+            return pinned == null ? new Lease(connections.open(), true) : new Lease(pinned, false);
         }
 
         @Override
@@ -266,7 +314,7 @@ public final class JdbcAdapter implements Adapter {
             }
             try (Lease lease = lease()) {
                 Connection connection = lease.connection;
-                boolean owned = transaction == null;
+                boolean owned = !inTransaction;
                 boolean previousAutoCommit = connection.getAutoCommit();
                 if (owned) connection.setAutoCommit(false);
                 Savepoint savepoint = null;
@@ -277,7 +325,8 @@ public final class JdbcAdapter implements Adapter {
                         savepoint = connection.setSavepoint();
                     }
                     List<EntityRecord> stored = new ArrayList<>();
-                    List<String> columns = columns(connection, entity);
+                    TableMeta meta = tableMeta(connection, entity);
+                    List<String> columns = meta.columns();
                     int start = 0;
                     while (start < records.size()) {
                         EntityRecord record = records.get(start);
@@ -346,6 +395,103 @@ public final class JdbcAdapter implements Adapter {
         }
 
         @Override
+        public @NotNull List<MutationResult> insertIfAbsent(
+                @NotNull String entity, @NotNull List<EntityRecord> records) {
+            if (records.isEmpty()) return List.of();
+            for (EntityRecord record : records) {
+                if (record.values().isEmpty()) throw new IllegalArgumentException("record has no values");
+            }
+            List<String> sampleFields =
+                    records.getFirst().values().keySet().stream().sorted().toList();
+            if (profile.insertIfAbsentSql(entity, sampleFields) == null) {
+                return records.stream()
+                        .map(record -> insertResult(entity, record))
+                        .toList();
+            }
+            try (Lease lease = lease()) {
+                Connection connection = lease.connection;
+                boolean owned = !inTransaction;
+                boolean previousAutoCommit = connection.getAutoCommit();
+                if (owned) connection.setAutoCommit(false);
+                Savepoint savepoint = null;
+                try {
+                    if (!owned) {
+                        if (previousAutoCommit)
+                            throw new SQLException("Transaction connection must disable auto-commit for batch inserts");
+                        savepoint = connection.setSavepoint();
+                    }
+                    List<MutationResult> results = new ArrayList<>(records.size());
+                    int start = 0;
+                    int batchLimit = OperationContext.options().jdbcBatchSize();
+                    while (start < records.size()) {
+                        List<String> fields = records.get(start).values().keySet().stream()
+                                .sorted()
+                                .toList();
+                        String sql = profile.insertIfAbsentSql(entity, fields);
+                        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                            int end = start;
+                            while (end < records.size()
+                                    && end - start < batchLimit
+                                    && fields.equals(records.get(end).values().keySet().stream()
+                                            .sorted()
+                                            .toList())) {
+                                bind(
+                                        statement,
+                                        fields.stream()
+                                                .map(records.get(end)::get)
+                                                .toList());
+                                statement.addBatch();
+                                end++;
+                            }
+                            for (int count : statement.executeBatch()) {
+                                if (count == Statement.EXECUTE_FAILED) {
+                                    throw new SQLException("Batch insertIfAbsent failed");
+                                }
+                                if (count == Statement.SUCCESS_NO_INFO) {
+                                    results.add(new MutationResult(-1, -1, 0, MutationResult.Outcome.INSERTED));
+                                } else if (count == 0) {
+                                    results.add(new MutationResult(0, 0, 1, MutationResult.Outcome.CONFLICT));
+                                } else {
+                                    results.add(MutationResult.changed(count, MutationResult.Outcome.INSERTED));
+                                }
+                            }
+                            start = end;
+                        }
+                    }
+                    if (owned) connection.commit();
+                    return List.copyOf(results);
+                } catch (SQLException | RuntimeException failure) {
+                    if (owned) {
+                        try {
+                            connection.rollback();
+                        } catch (SQLException rollback) {
+                            failure.addSuppressed(rollback);
+                        }
+                    } else if (savepoint != null) {
+                        try {
+                            connection.rollback(savepoint);
+                        } catch (SQLException rollback) {
+                            rollback.addSuppressed(failure);
+                            throw new TavaException.Transaction(
+                                    "Rollback failed after batch insertIfAbsent into " + entity, rollback);
+                        }
+                    }
+                    throw failure;
+                } finally {
+                    if (savepoint != null) {
+                        try {
+                            connection.releaseSavepoint(savepoint);
+                        } catch (SQLException ignored) {
+                        }
+                    }
+                    if (owned) connection.setAutoCommit(previousAutoCommit);
+                }
+            } catch (SQLException failure) {
+                throw data("Batch insertIfAbsent into " + entity, failure);
+            }
+        }
+
+        @Override
         public @NotNull EntityRecord insert(@NotNull String entity, @NotNull EntityRecord record) {
             if (record.values().isEmpty()) throw new IllegalArgumentException("record has no values");
             try (Lease lease = lease()) {
@@ -363,11 +509,34 @@ public final class JdbcAdapter implements Adapter {
             List<String> fields = new ArrayList<>(record.values().keySet());
             String sql = fields.isEmpty() ? profile.insertDefaultValues(entity, keyColumn) : insertSql(entity, fields);
             String action = "Insert into " + entity;
-            if (transaction == null) {
+            if (!inTransaction) {
+                if (pinned != null) {
+                    try {
+                        boolean previous = pinned.getAutoCommit();
+                        pinned.setAutoCommit(false);
+                        try {
+                            Object key = insertGeneratedKey(
+                                    pinned, entity, sql, record.values().values(), keyColumn);
+                            pinned.commit();
+                            return key;
+                        } catch (SQLException | RuntimeException | Error failure) {
+                            try {
+                                pinned.rollback();
+                            } catch (SQLException rollback) {
+                                failure.addSuppressed(rollback);
+                            }
+                            throw failure;
+                        } finally {
+                            pinned.setAutoCommit(previous);
+                        }
+                    } catch (SQLException failure) {
+                        throw data(action, failure);
+                    }
+                }
                 return inTransaction(store -> {
                     try {
                         return store.insertGeneratedKey(
-                                entity, sql, record.values().values(), keyColumn);
+                                store.pinned, entity, sql, record.values().values(), keyColumn);
                     } catch (SQLException failure) {
                         throw data(action, failure);
                     }
@@ -375,14 +544,16 @@ public final class JdbcAdapter implements Adapter {
             }
             return withSavepoint(
                     action,
-                    () -> insertGeneratedKey(entity, sql, record.values().values(), keyColumn));
+                    () -> insertGeneratedKey(
+                            pinned, entity, sql, record.values().values(), keyColumn));
         }
 
-        private Object insertGeneratedKey(String entity, String sql, Collection<?> values, String keyColumn)
+        private Object insertGeneratedKey(
+                Connection connection, String entity, String sql, Collection<?> values, String keyColumn)
                 throws SQLException {
             String returning = profile.insertReturningKeySql(entity, sql, keyColumn);
             if (returning != null) {
-                try (PreparedStatement statement = transaction.prepareStatement(returning)) {
+                try (PreparedStatement statement = connection.prepareStatement(returning)) {
                     bind(statement, values);
                     try (ResultSet keys = statement.executeQuery()) {
                         if (!keys.next()) throw new SQLException("Insert did not return a generated key");
@@ -392,7 +563,7 @@ public final class JdbcAdapter implements Adapter {
             }
             // Oracle interpolates the requested column into its RETURNING clause verbatim.
             String generatedColumn = profile.name().equals("oracle") ? profile.quote(keyColumn) : keyColumn;
-            try (PreparedStatement statement = transaction.prepareStatement(sql, new String[] {generatedColumn})) {
+            try (PreparedStatement statement = connection.prepareStatement(sql, new String[] {generatedColumn})) {
                 bind(statement, values);
                 if (statement.executeUpdate() != 1) throw new SQLException("Expected one inserted row");
                 try (ResultSet keys = statement.getGeneratedKeys()) {
@@ -405,15 +576,29 @@ public final class JdbcAdapter implements Adapter {
         @Override
         public Object upsertReturningKey(
                 String entity, Identity key, EntityRecord insert, Mutation update, String returnColumn) {
-            if (transaction == null) {
+            validateUpsertKey(key, insert, update);
+            List<String> conflictKeys = List.copyOf(key.values().keySet());
+            List<String> insertFields = List.copyOf(insert.values().keySet());
+            List<Object> insertValues = insertFields.stream().map(insert::get).toList();
+            JdbcProfile.StatementTemplate template = profile.upsertReturningSql(
+                    entity, conflictKeys, insertFields, insertValues, update, null, List.of(), List.of(returnColumn));
+            if (template != null) {
+                return executeNative(() -> {
+                    try (Lease lease = lease();
+                            PreparedStatement statement = lease.connection.prepareStatement(template.sql())) {
+                        bind(statement, template.parameters());
+                        try (ResultSet result = statement.executeQuery()) {
+                            if (!result.next()) throw new SQLException("Could not read the upserted row");
+                            return requireKey(result, returnColumn);
+                        }
+                    } catch (SQLException failure) {
+                        throw data("Upsert into " + entity, failure);
+                    }
+                });
+            }
+            if (!inTransaction) {
                 return retryTransaction(store -> store.upsertReturningKey(entity, key, insert, update, returnColumn));
             }
-            key.values().forEach((field, value) -> {
-                if (!Objects.deepEquals(value, insert.get(field)))
-                    throw new IllegalArgumentException("Insert must contain the matching key value for " + field);
-                if (update.values().containsKey(field) || update.operations().containsKey(field))
-                    throw new IllegalArgumentException("Upsert cannot change the matching key column: " + field);
-            });
             Predicate match = key.predicate();
             List<Object> parameters = new ArrayList<>();
             String lookup = profile.upsertKeyLookup(entity, returnColumn, predicateSql(match, parameters));
@@ -421,7 +606,7 @@ public final class JdbcAdapter implements Adapter {
                 if (update(entity, match, update) == 0) {
                     try {
                         withSavepoint("Insert into " + entity, () -> {
-                            try (PreparedStatement statement = transaction.prepareStatement(insertSql(
+                            try (PreparedStatement statement = pinned.prepareStatement(insertSql(
                                     entity, List.copyOf(insert.values().keySet())))) {
                                 bind(statement, insert.values().values());
                                 if (statement.executeUpdate() != 1) throw new SQLException("Expected one inserted row");
@@ -438,8 +623,54 @@ public final class JdbcAdapter implements Adapter {
             });
         }
 
+        @Override
+        public @NotNull Optional<EntityRecord> upsertReturning(
+                @NotNull String entity,
+                @NotNull Identity key,
+                @NotNull EntityRecord insert,
+                @NotNull Mutation update,
+                @Nullable Predicate condition,
+                @NotNull List<String> returnColumns) {
+            if (returnColumns.isEmpty()) throw new IllegalArgumentException("returnColumns must not be empty");
+            validateUpsertKey(key, insert, update);
+            List<String> conflictKeys = List.copyOf(key.values().keySet());
+            List<String> insertFields = List.copyOf(insert.values().keySet());
+            List<Object> insertValues = insertFields.stream().map(insert::get).toList();
+            List<Object> conditionParameters = new ArrayList<>();
+            String conditionSql = null;
+            if (condition != null && !(condition instanceof Predicate.All)) {
+                conditionSql = predicateSql(condition, conditionParameters, profile.quote(entity) + ".");
+            }
+            JdbcProfile.StatementTemplate template = profile.upsertReturningSql(
+                    entity,
+                    conflictKeys,
+                    insertFields,
+                    insertValues,
+                    update,
+                    conditionSql,
+                    conditionParameters,
+                    returnColumns);
+            if (template == null) {
+                throw new TavaException.Capability(
+                        profile.name() + " does not support single-statement upsertReturning");
+            }
+            return executeNative(() -> {
+                try (Lease lease = lease();
+                        PreparedStatement statement = lease.connection.prepareStatement(template.sql())) {
+                    bind(statement, template.parameters());
+                    try (ResultSet result = statement.executeQuery()) {
+                        if (!result.next()) return Optional.empty();
+                        ResultSetMetaData metadata = result.getMetaData();
+                        return Optional.of(readRecord(result, metadata, metadata.getColumnCount()));
+                    }
+                } catch (SQLException failure) {
+                    throw data("Upsert returning into " + entity, failure);
+                }
+            });
+        }
+
         private Optional<Object> lookupKey(String sql, List<?> parameters, String column) throws SQLException {
-            try (PreparedStatement statement = transaction.prepareStatement(sql)) {
+            try (PreparedStatement statement = pinned.prepareStatement(sql)) {
                 bind(statement, parameters);
                 try (ResultSet result = statement.executeQuery()) {
                     if (!result.next()) return Optional.empty();
@@ -450,12 +681,12 @@ public final class JdbcAdapter implements Adapter {
 
         private <R> R withSavepoint(String action, JdbcWrite<R> operation) {
             try {
-                Savepoint savepoint = transaction.setSavepoint();
+                Savepoint savepoint = pinned.setSavepoint();
                 try {
                     return operation.run();
                 } catch (SQLException | RuntimeException | Error failure) {
                     try {
-                        transaction.rollback(savepoint);
+                        pinned.rollback(savepoint);
                     } catch (SQLException rollback) {
                         failure.addSuppressed(rollback);
                         throw new TavaException.Transaction("Rollback failed after " + action, failure);
@@ -463,7 +694,7 @@ public final class JdbcAdapter implements Adapter {
                     throw failure;
                 } finally {
                     try {
-                        transaction.releaseSavepoint(savepoint);
+                        pinned.releaseSavepoint(savepoint);
                     } catch (SQLException ignored) {
                     }
                 }
@@ -559,12 +790,73 @@ public final class JdbcAdapter implements Adapter {
             try (Lease lease = lease()) {
                 return new QueryDiagnostics(
                         "jdbc-keyset",
-                        KeysetPagination.ordering(query.sorting(), primaryKeys(lease.connection, entity)),
+                        KeysetPagination.ordering(
+                                query.sorting(),
+                                tableMeta(lease.connection, entity).primaryKeys()),
                         false,
                         "Parameterized SELECT; index selection and table scans are determined by the database optimizer");
             } catch (SQLException failure) {
                 throw data("Explain " + entity, failure);
             }
+        }
+
+        @Override
+        public List<EntityRecord> aggregate(String entity, Aggregation aggregation) {
+            List<Object> parameters = new ArrayList<>();
+            List<String> projections = new ArrayList<>(
+                    aggregation.groupBy().size() + aggregation.metrics().size());
+            List<String> groupCols =
+                    aggregation.groupBy().stream().map(profile::quote).toList();
+            projections.addAll(groupCols);
+            for (Aggregation.Metric metric : aggregation.metrics()) {
+                String expr = metricSql(metric, parameters);
+                projections.add(expr + " AS " + profile.quote(metric.alias()));
+            }
+            StringBuilder sql = new StringBuilder("SELECT ")
+                    .append(String.join(", ", projections))
+                    .append(" FROM ")
+                    .append(profile.quote(entity));
+            appendWhere(sql, parameters, aggregation.predicate());
+            if (!groupCols.isEmpty()) {
+                sql.append(" GROUP BY ").append(String.join(", ", groupCols));
+            }
+            try (Lease lease = lease();
+                    PreparedStatement statement = lease.connection.prepareStatement(sql.toString())) {
+                bind(statement, parameters);
+                try (ResultSet result = statement.executeQuery()) {
+                    ResultSetMetaData metadata = result.getMetaData();
+                    int columns = metadata.getColumnCount();
+                    List<EntityRecord> rows = new ArrayList<>();
+                    while (result.next()) rows.add(readRecord(result, metadata, columns));
+                    return List.copyOf(rows);
+                }
+            } catch (SQLException failure) {
+                throw data("Aggregate " + entity, failure);
+            }
+        }
+
+        private String metricSql(Aggregation.Metric metric, List<Object> parameters) {
+            if (metric.filter() == null || metric.filter() instanceof Predicate.All) {
+                return switch (metric.operation()) {
+                    case COUNT -> "COUNT(*)";
+                    case SUM -> "SUM(" + profile.quote(metric.field()) + ")";
+                    case AVG -> "AVG(" + profile.quote(metric.field()) + ")";
+                    case MIN -> "MIN(" + profile.quote(metric.field()) + ")";
+                    case MAX -> "MAX(" + profile.quote(metric.field()) + ")";
+                };
+            }
+            String condition = predicateSql(metric.filter(), parameters);
+            if (metric.operation() == Aggregation.Operation.COUNT) {
+                return "COUNT(CASE WHEN " + condition + " THEN 1 END)";
+            }
+            String valueExpr = "CASE WHEN " + condition + " THEN " + profile.quote(metric.field()) + " END";
+            return switch (metric.operation()) {
+                case SUM -> "SUM(" + valueExpr + ")";
+                case AVG -> "AVG(" + valueExpr + ")";
+                case MIN -> "MIN(" + valueExpr + ")";
+                case MAX -> "MAX(" + valueExpr + ")";
+                default -> throw new IllegalStateException("Unexpected operation: " + metric.operation());
+            };
         }
 
         @Override
@@ -591,6 +883,21 @@ public final class JdbcAdapter implements Adapter {
         }
 
         @Override
+        public long executeSql(String sql, List<?> parameters) {
+            try (Lease lease = lease();
+                    PreparedStatement statement = lease.connection.prepareStatement(sql)) {
+                bind(statement, parameters);
+                int updated = statement.executeUpdate();
+                if (DDL_PREFIX_PATTERN.matcher(sql).find()) {
+                    tableCache.clear();
+                }
+                return updated;
+            } catch (SQLException failure) {
+                throw data("Execute SQL statement", failure);
+            }
+        }
+
+        @Override
         public Optional<EntityRecord> findOne(String entity, Predicate predicate) {
             List<Object> parameters = new ArrayList<>();
             StringBuilder sql = new StringBuilder("SELECT * FROM ").append(profile.quote(entity));
@@ -610,73 +917,109 @@ public final class JdbcAdapter implements Adapter {
         }
 
         @Override
+        public Optional<EntityRecord> findOne(
+                String entity, Query query, @Nullable Class<? extends Record> sourceType) {
+            List<Object> parameters = new ArrayList<>();
+            String projection = query.projection().isEmpty()
+                    ? profile.quote(entity) + ".*"
+                    : query.projection().stream().map(profile::quote).collect(Collectors.joining(", "));
+            StringBuilder sql = new StringBuilder("SELECT ")
+                    .append(projection)
+                    .append(" FROM ")
+                    .append(profile.quote(entity));
+            appendWhere(sql, parameters, query.predicate());
+            if (query.sorting().isEmpty()) {
+                sql.append(profile.defaultPaginationOrder());
+            } else {
+                Set<String> nonNull = nonNullColumnsHint(entity, sourceType);
+                sql.append(" ORDER BY ")
+                        .append(query.sorting().stream()
+                                .map(sort -> profile.orderBy(
+                                        profile.quote(sort.field()), sort.direction(), !nonNull.contains(sort.field())))
+                                .collect(Collectors.joining(", ")));
+            }
+            sql.append(profile.pagination(1, query.offset()));
+            try (Lease lease = lease();
+                    PreparedStatement statement = lease.connection.prepareStatement(sql.toString())) {
+                bind(statement, parameters);
+                try (ResultSet result = statement.executeQuery()) {
+                    if (!result.next()) return Optional.empty();
+                    ResultSetMetaData metadata = result.getMetaData();
+                    return Optional.of(readRecord(result, metadata, metadata.getColumnCount()));
+                }
+            } catch (SQLException failure) {
+                throw data("Query " + entity, failure);
+            }
+        }
+
+        @Override
         public @NotNull Page<EntityRecord> find(@NotNull String entity, @NotNull Query query) {
+            return find(entity, query, null);
+        }
+
+        @Override
+        public Page<EntityRecord> find(String entity, Query query, @Nullable Class<? extends Record> sourceType) {
             try (Lease lease = lease()) {
                 Connection connection = lease.connection;
-                String namespace;
-                try {
-                    namespace = connection.getSchema();
-                } catch (SQLFeatureNotSupportedException unsupported) {
-                    namespace = null;
-                }
-                SortedMap<Integer, String> keys = new TreeMap<>();
-                try (ResultSet primary =
-                        connection.getMetaData().getPrimaryKeys(connection.getCatalog(), namespace, entity)) {
-                    while (primary.next()) keys.put(primary.getInt("KEY_SEQ"), primary.getString("COLUMN_NAME"));
-                }
+                TableMeta meta = metadataFor(connection, entity, sourceType);
+                List<String> keys = meta.primaryKeys();
                 if (keys.isEmpty())
                     throw new TavaException.Capability("Pagination requires a primary key on " + entity);
-                List<Sort> order = KeysetPagination.ordering(query.sorting(), List.copyOf(keys.values()));
+                List<Sort> order = KeysetPagination.ordering(query.sorting(), keys);
                 Predicate where = query.predicate();
                 if (query.cursor() != null) {
                     List<Object> values =
                             KeysetCursor.decode(query.cursor(), profile.name() + ":" + entity, query, order);
-                    where = Predicate.and(where, KeysetPagination.after(order, values));
+                    where = Predicate.and(where, KeysetPagination.after(order, values, meta.notNullColumns()));
                 }
                 List<Object> parameters = new ArrayList<>();
                 String projection = query.projection().isEmpty()
                         ? profile.quote(entity) + ".*"
                         : query.projection().stream().map(profile::quote).collect(Collectors.joining(", "));
-                String aliasPrefix =
-                        "_tava_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12) + "_";
-                List<String> extraColumns = new ArrayList<>(order.size());
-                for (int i = 0; i < order.size(); i++) {
-                    extraColumns.add(profile.quote(order.get(i).field()) + " AS " + profile.quote(aliasPrefix + i));
+                boolean includeCursorColumns = query.offset() == 0;
+                StringBuilder sql = new StringBuilder("SELECT ").append(projection);
+                if (includeCursorColumns) {
+                    String aliasPrefix = "_tava_"
+                            + UUID.randomUUID().toString().replace("-", "").substring(0, 12) + "_";
+                    List<String> extraColumns = new ArrayList<>(order.size());
+                    for (int i = 0; i < order.size(); i++) {
+                        extraColumns.add(profile.quote(order.get(i).field()) + " AS " + profile.quote(aliasPrefix + i));
+                    }
+                    sql.append(", ").append(String.join(", ", extraColumns));
                 }
-                String extra = String.join(", ", extraColumns);
-                StringBuilder sql = new StringBuilder("SELECT ")
-                        .append(projection)
-                        .append(", ")
-                        .append(extra)
-                        .append(" FROM ")
-                        .append(profile.quote(entity));
+                sql.append(" FROM ").append(profile.quote(entity));
                 appendWhere(sql, parameters, where);
                 sql.append(" ORDER BY ");
                 sql.append(order.stream()
-                        .map(sort -> {
-                            String field = profile.quote(sort.field());
-                            return "CASE WHEN " + field + " IS NULL THEN 0 ELSE 1 END " + sort.direction() + ", "
-                                    + field + " " + sort.direction();
-                        })
+                        .map(sort -> profile.orderBy(
+                                profile.quote(sort.field()),
+                                sort.direction(),
+                                !meta.notNullColumns().contains(sort.field())))
                         .collect(Collectors.joining(", ")));
                 int requested = query.limit() == 0 ? OperationContext.options().defaultPageSize() : query.limit();
-                sql.append(profile.pagination(requested + 1, 0));
+                sql.append(profile.pagination(requested + 1, query.offset()));
                 try (PreparedStatement statement = connection.prepareStatement(sql.toString())) {
                     bind(statement, parameters);
                     try (ResultSet rs = statement.executeQuery()) {
                         ResultSetMetaData metadata = rs.getMetaData();
-                        int visible = metadata.getColumnCount() - order.size();
+                        int visible = includeCursorColumns
+                                ? metadata.getColumnCount() - order.size()
+                                : metadata.getColumnCount();
                         List<EntityRecord> records = new ArrayList<>(Math.min(requested, 1023) + 1);
-                        List<List<Object>> positions = new ArrayList<>(Math.min(requested, 1023) + 1);
+                        List<List<Object>> positions =
+                                includeCursorColumns ? new ArrayList<>(Math.min(requested, 1023) + 1) : List.of();
                         while (rs.next()) {
                             records.add(readRecord(rs, metadata, visible));
-                            List<Object> position = new ArrayList<>(order.size());
-                            for (int i = 1; i <= order.size(); i++) position.add(readValue(rs, metadata, visible + i));
-                            positions.add(position);
+                            if (includeCursorColumns) {
+                                List<Object> position = new ArrayList<>(order.size());
+                                for (int i = 1; i <= order.size(); i++)
+                                    position.add(readValue(rs, metadata, visible + i));
+                                positions.add(position);
+                            }
                         }
                         boolean more = records.size() > requested;
                         if (more) records.removeLast();
-                        String cursor = more
+                        String cursor = includeCursorColumns && more
                                 ? KeysetCursor.encode(
                                         profile.name() + ":" + entity, query, order, positions.get(requested - 1))
                                 : null;
@@ -692,8 +1035,8 @@ public final class JdbcAdapter implements Adapter {
         public long update(@NotNull String entity, @NotNull Predicate predicate, @NotNull Mutation mutation) {
             if (mutation.values().isEmpty() && mutation.operations().isEmpty()) return 0;
             List<Object> parameters = new ArrayList<>(mutation.values().values());
-            StringBuilder sql =
-                    new StringBuilder("UPDATE ").append(profile.quote(entity)).append(" SET ");
+            String quotedTable = profile.quote(entity);
+            StringBuilder sql = new StringBuilder("UPDATE ").append(quotedTable).append(" SET ");
             List<String> assignments = new ArrayList<>(
                     mutation.values().size() + mutation.operations().size());
             for (String field : mutation.values().keySet()) assignments.add(profile.quote(field) + " = ?");
@@ -704,7 +1047,8 @@ public final class JdbcAdapter implements Adapter {
                     parameters.add(operation.value());
                     return;
                 }
-                JdbcProfile.MutationExpression expression = profile.collectionMutation(quoted, operation);
+                JdbcProfile.MutationExpression expression = profile.expressionMutation(quotedTable, quoted, operation);
+                if (expression == null) expression = profile.collectionMutation(quoted, operation);
                 if (expression == null)
                     throw new TavaException.Capability(
                             profile.name() + " does not support " + operation.kind() + " database-side mutations");
@@ -742,15 +1086,44 @@ public final class JdbcAdapter implements Adapter {
                 @NotNull Predicate identity,
                 @NotNull EntityRecord insert,
                 @NotNull Mutation update) {
-            if (transaction == null) {
-                return retryTransaction(store -> store.upsert(entity, identity, insert, update));
+            return upsert(entity, identity, insert, update, null);
+        }
+
+        @Override
+        public @NotNull MutationResult upsert(
+                @NotNull String entity,
+                @NotNull Predicate identity,
+                @NotNull EntityRecord insert,
+                @NotNull Mutation update,
+                @Nullable Predicate condition) {
+            boolean hasCondition = condition != null && !(condition instanceof Predicate.All);
+            JdbcProfile.StatementTemplate template =
+                    buildNativeUpsertTemplate(entity, identity, insert, update, condition);
+            if (template != null) {
+                return executeNative(() -> {
+                    try (Lease lease = lease();
+                            PreparedStatement statement = lease.connection.prepareStatement(template.sql())) {
+                        bind(statement, template.parameters());
+                        int affected = statement.executeUpdate();
+                        return mapUpsertCount(affected, template.distinguishesInsertVsUpdate(), update);
+                    } catch (SQLException failure) {
+                        throw data("Upsert into " + entity, failure);
+                    }
+                });
+            }
+            if (hasCondition) {
+                throw new TavaException.Capability(
+                        profile.name() + " does not support conditional single-statement upsert");
+            }
+            if (!inTransaction) {
+                return retryTransaction(store -> store.upsert(entity, identity, insert, update, null));
             }
             long changed = update(entity, identity, update);
             if (changed > 0) return MutationResult.changed(changed, MutationResult.Outcome.UPDATED);
             Savepoint savepoint = null;
             try {
                 try {
-                    savepoint = transaction.setSavepoint();
+                    savepoint = pinned.setSavepoint();
                 } catch (SQLException failure) {
                     throw data("Create upsert savepoint", failure);
                 }
@@ -758,7 +1131,7 @@ public final class JdbcAdapter implements Adapter {
                 return MutationResult.changed(1, MutationResult.Outcome.INSERTED);
             } catch (TavaException.Conflict conflict) {
                 try {
-                    if (savepoint != null) transaction.rollback(savepoint);
+                    if (savepoint != null) pinned.rollback(savepoint);
                 } catch (SQLException failure) {
                     conflict.addSuppressed(failure);
                     throw conflict;
@@ -783,11 +1156,202 @@ public final class JdbcAdapter implements Adapter {
                 throw conflict;
             } finally {
                 try {
-                    if (savepoint != null) transaction.releaseSavepoint(savepoint);
+                    if (savepoint != null) pinned.releaseSavepoint(savepoint);
                 } catch (SQLException ignored) {
                 }
             }
         }
+
+        @Override
+        public @NotNull List<MutationResult> upsert(
+                @NotNull String entity,
+                @NotNull List<Predicate> identities,
+                @NotNull List<EntityRecord> inserts,
+                @NotNull List<Mutation> updates) {
+            if (identities.size() != inserts.size() || identities.size() != updates.size()) {
+                throw new IllegalArgumentException("Bulk upsert lists must have the same size");
+            }
+            if (identities.isEmpty()) return List.of();
+            List<JdbcProfile.StatementTemplate> templates = new ArrayList<>(identities.size());
+            boolean allNative = true;
+            for (int i = 0; i < identities.size(); i++) {
+                JdbcProfile.StatementTemplate template =
+                        buildNativeUpsertTemplate(entity, identities.get(i), inserts.get(i), updates.get(i), null);
+                if (template == null) {
+                    allNative = false;
+                    break;
+                }
+                templates.add(template);
+            }
+            if (!allNative) {
+                List<MutationResult> results = new ArrayList<>(identities.size());
+                for (int i = 0; i < identities.size(); i++) {
+                    results.add(upsert(entity, identities.get(i), inserts.get(i), updates.get(i)));
+                }
+                return List.copyOf(results);
+            }
+            try (Lease lease = lease()) {
+                Connection connection = lease.connection;
+                boolean owned = !inTransaction;
+                boolean previousAutoCommit = connection.getAutoCommit();
+                if (owned) connection.setAutoCommit(false);
+                Savepoint savepoint = null;
+                try {
+                    if (!owned) {
+                        if (previousAutoCommit)
+                            throw new SQLException("Transaction connection must disable auto-commit for batch upserts");
+                        savepoint = connection.setSavepoint();
+                    }
+                    List<MutationResult> results = new ArrayList<>(templates.size());
+                    int batchLimit = OperationContext.options().jdbcBatchSize();
+                    int start = 0;
+                    while (start < templates.size()) {
+                        JdbcProfile.StatementTemplate first = templates.get(start);
+                        String sql = first.sql();
+                        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                            int end = start;
+                            while (end < templates.size()
+                                    && end - start < batchLimit
+                                    && sql.equals(templates.get(end).sql())) {
+                                bind(statement, templates.get(end).parameters());
+                                statement.addBatch();
+                                end++;
+                            }
+                            int[] counts = statement.executeBatch();
+                            for (int i = 0; i < counts.length; i++) {
+                                if (counts[i] == Statement.EXECUTE_FAILED) {
+                                    throw new SQLException("Batch upsert failed");
+                                }
+                                results.add(mapUpsertCount(
+                                        counts[i], first.distinguishesInsertVsUpdate(), updates.get(start + i)));
+                            }
+                            start = end;
+                        }
+                    }
+                    if (owned) connection.commit();
+                    return List.copyOf(results);
+                } catch (SQLException | RuntimeException failure) {
+                    if (owned) {
+                        try {
+                            connection.rollback();
+                        } catch (SQLException rollback) {
+                            failure.addSuppressed(rollback);
+                        }
+                    } else if (savepoint != null) {
+                        try {
+                            connection.rollback(savepoint);
+                        } catch (SQLException rollback) {
+                            rollback.addSuppressed(failure);
+                            throw new TavaException.Transaction(
+                                    "Rollback failed after batch upsert into " + entity, rollback);
+                        }
+                    }
+                    throw failure;
+                } finally {
+                    if (savepoint != null) {
+                        try {
+                            connection.releaseSavepoint(savepoint);
+                        } catch (SQLException ignored) {
+                        }
+                    }
+                    if (owned) connection.setAutoCommit(previousAutoCommit);
+                }
+            } catch (SQLException failure) {
+                throw data("Batch upsert into " + entity, failure);
+            }
+        }
+
+        private <R> R executeNative(Supplier<R> action) {
+            if (inTransaction || pinned != null) return action.get();
+            for (int attempt = 1; ; attempt++) {
+                try {
+                    return action.get();
+                } catch (RuntimeException failure) {
+                    SQLException sql = sqlCause(failure);
+                    if (attempt == 8
+                            || sql == null
+                            || !(profile.retryableWrite(sql) || "40001".equals(sql.getSQLState()))) {
+                        throw failure;
+                    }
+                    LockSupport.parkNanos(attempt * 2_000_000L);
+                }
+            }
+        }
+
+        private @Nullable JdbcProfile.StatementTemplate buildNativeUpsertTemplate(
+                String entity,
+                Predicate identity,
+                EntityRecord insert,
+                Mutation update,
+                @Nullable Predicate condition) {
+            Map<String, Object> keyValues = extractEqualityColumns(identity);
+            if (keyValues == null || keyValues.isEmpty()) return null;
+            for (var entry : keyValues.entrySet()) {
+                if (!insert.values().containsKey(entry.getKey())
+                        || !Objects.deepEquals(entry.getValue(), insert.get(entry.getKey()))) {
+                    return null;
+                }
+                if (update.values().containsKey(entry.getKey())
+                        || update.operations().containsKey(entry.getKey())) {
+                    return null;
+                }
+            }
+            List<String> conflictKeys = List.copyOf(keyValues.keySet());
+            List<String> insertFields = List.copyOf(insert.values().keySet());
+            List<Object> insertValues = insertFields.stream().map(insert::get).toList();
+            List<Object> conditionParams = new ArrayList<>();
+            String conditionSql = null;
+            if (condition != null && !(condition instanceof Predicate.All)) {
+                conditionSql = predicateSql(condition, conditionParams, profile.quote(entity) + ".");
+            }
+            return profile.upsertSql(
+                    entity, conflictKeys, insertFields, insertValues, update, conditionSql, conditionParams);
+        }
+    }
+
+    private static MutationResult mapUpsertCount(int affected, boolean distinguishesInsertVsUpdate, Mutation update) {
+        if (affected == Statement.SUCCESS_NO_INFO) {
+            return new MutationResult(-1, -1, 0, MutationResult.Outcome.UPDATED);
+        }
+        if (distinguishesInsertVsUpdate) {
+            if (affected == 1) return MutationResult.changed(1, MutationResult.Outcome.INSERTED);
+            if (affected == 2) return MutationResult.changed(1, MutationResult.Outcome.UPDATED);
+            return new MutationResult(1, 0, 0, MutationResult.Outcome.UNCHANGED);
+        }
+        if (affected == 0) return new MutationResult(1, 0, 0, MutationResult.Outcome.UNCHANGED);
+        boolean noUpdate = update.values().isEmpty() && update.operations().isEmpty();
+        return MutationResult.changed(
+                affected, noUpdate ? MutationResult.Outcome.INSERTED : MutationResult.Outcome.UPDATED);
+    }
+
+    private static void validateUpsertKey(Identity key, EntityRecord insert, Mutation update) {
+        key.values().forEach((field, value) -> {
+            if (!Objects.deepEquals(value, insert.get(field)))
+                throw new IllegalArgumentException("Insert must contain the matching key value for " + field);
+            if (update.values().containsKey(field) || update.operations().containsKey(field))
+                throw new IllegalArgumentException("Upsert cannot change the matching key column: " + field);
+        });
+    }
+
+    private static @Nullable Map<String, Object> extractEqualityColumns(Predicate predicate) {
+        Map<String, Object> columns = new LinkedHashMap<>();
+        if (!collectEqualityColumns(predicate, columns)) return null;
+        return columns;
+    }
+
+    private static boolean collectEqualityColumns(Predicate predicate, Map<String, Object> columns) {
+        if (predicate instanceof Predicate.Comparison comparison) {
+            if (comparison.operator() != Predicate.Operator.EQ || comparison.value() == null) return false;
+            columns.put(comparison.field(), comparison.value());
+            return true;
+        }
+        if (predicate instanceof Predicate.Junction junction && junction.and()) {
+            for (Predicate child : junction.predicates()) {
+                if (!collectEqualityColumns(child, columns)) return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     private <R> R retryTransaction(Function<JdbcStore, R> operation) {
@@ -831,37 +1395,98 @@ public final class JdbcAdapter implements Adapter {
         return value;
     }
 
-    private List<String> primaryKeys(Connection connection, String entity) throws SQLException {
-        String namespace;
-        try {
-            namespace = connection.getSchema();
-        } catch (SQLFeatureNotSupportedException unsupported) {
-            namespace = null;
+    private TableMeta metadataFor(Connection connection, String entity, @Nullable Class<? extends Record> sourceType)
+            throws SQLException {
+        if (sourceType != null) {
+            EntityDefinition def = RecordSchemas.describe(sourceType);
+            List<String> keys = new ArrayList<>();
+            List<String> cols = new ArrayList<>(def.fields().size());
+            Set<String> nonNull = new HashSet<>();
+            Set<String> generated = new HashSet<>();
+            for (FieldDefinition field : def.fields()) {
+                cols.add(field.name());
+                if (field.identity()) keys.add(field.name());
+                if (!field.nullable()) nonNull.add(field.name());
+                if (field.generated() == GeneratedValue.IDENTITY
+                        || field.generated() == GeneratedValue.NOW
+                        || field.defaultExpression() != null) {
+                    generated.add(field.name());
+                }
+            }
+            if (!keys.isEmpty()) {
+                return new TableMeta(List.copyOf(keys), List.copyOf(cols), Set.copyOf(nonNull), Set.copyOf(generated));
+            }
         }
-        SortedMap<Integer, String> keys = new TreeMap<>();
-        try (ResultSet result = connection.getMetaData().getPrimaryKeys(connection.getCatalog(), namespace, entity)) {
-            while (result.next()) keys.put(result.getInt("KEY_SEQ"), result.getString("COLUMN_NAME"));
-        }
-        return List.copyOf(keys.values());
+        return tableMeta(connection, entity);
     }
 
-    private List<String> columns(Connection connection, String entity) throws SQLException {
+    private Set<String> nonNullColumnsHint(String entity, @Nullable Class<? extends Record> sourceType) {
+        if (sourceType != null) {
+            EntityDefinition def = RecordSchemas.describe(sourceType);
+            Set<String> nonNull = new HashSet<>();
+            for (FieldDefinition field : def.fields()) {
+                if (!field.nullable()) nonNull.add(field.name());
+            }
+            return Set.copyOf(nonNull);
+        }
+        TableMeta cached = tableCache.get(entity);
+        return cached == null ? Set.of() : cached.notNullColumns();
+    }
+
+    private TableMeta tableMeta(Connection connection, String entity) throws SQLException {
+        TableMeta cached = tableCache.get(entity);
+        if (cached != null) return cached;
         String namespace;
         try {
             namespace = connection.getSchema();
         } catch (SQLFeatureNotSupportedException unsupported) {
             namespace = null;
         }
-        List<String> names = new ArrayList<>();
-        try (ResultSet result = connection.getMetaData().getColumns(connection.getCatalog(), namespace, entity, "%")) {
-            while (result.next()) names.add(result.getString("COLUMN_NAME"));
+        String catalog = connection.getCatalog();
+        DatabaseMetaData meta = connection.getMetaData();
+        SortedMap<Integer, String> keys = new TreeMap<>();
+        try (ResultSet result = meta.getPrimaryKeys(catalog, namespace, entity)) {
+            while (result.next()) keys.put(result.getInt("KEY_SEQ"), result.getString("COLUMN_NAME"));
         }
-        return names;
+        List<String> primaryKeys = List.copyOf(keys.values());
+        Set<String> keySet = new HashSet<>(primaryKeys);
+        List<String> names = new ArrayList<>();
+        Set<String> nonNull = new HashSet<>(primaryKeys);
+        Set<String> generated = new HashSet<>();
+        String escape = meta.getSearchStringEscape();
+        String tablePattern = entity;
+        if (escape != null && !escape.isEmpty()) {
+            tablePattern = entity.replace(escape, escape + escape)
+                    .replace("_", escape + "_")
+                    .replace("%", escape + "%");
+        }
+        try (ResultSet result = meta.getColumns(catalog, namespace, tablePattern, "%")) {
+            while (result.next()) {
+                String name = result.getString("COLUMN_NAME");
+                // Oracle exposes COLUMN_DEF as a LONG stream that must be read before higher column indices.
+                String defaultValue = result.getString("COLUMN_DEF");
+                String autoIncrement = result.getString("IS_AUTOINCREMENT");
+                int nullable = result.getInt("NULLABLE");
+                names.add(name);
+                if (keySet.contains(name) || nullable == DatabaseMetaData.columnNoNulls) {
+                    nonNull.add(name);
+                }
+                if ("YES".equals(autoIncrement) || defaultValue != null) {
+                    generated.add(name);
+                }
+            }
+        }
+        TableMeta computed = new TableMeta(primaryKeys, List.copyOf(names), Set.copyOf(nonNull), Set.copyOf(generated));
+        if (!names.isEmpty()) {
+            tableCache.putIfAbsent(entity, computed);
+        }
+        return computed;
     }
 
     private EntityRecord insertStored(Connection connection, String entity, EntityRecord record) throws SQLException {
         List<String> fields = new ArrayList<>(record.values().keySet());
-        List<String> keys = primaryKeys(connection, entity);
+        TableMeta meta = tableMeta(connection, entity);
+        List<String> keys = meta.primaryKeys();
         List<String> missingKeys =
                 keys.stream().filter(key -> !record.values().containsKey(key)).toList();
         Map<String, Object> values = new LinkedHashMap<>(record.values());
@@ -879,7 +1504,8 @@ public final class JdbcAdapter implements Adapter {
                 }
             }
         }
-        if (!keys.isEmpty() && keys.stream().allMatch(key -> values.get(key) != null)) {
+        boolean needsLookup = !meta.generatedColumns().stream().allMatch(values::containsKey);
+        if (needsLookup && !keys.isEmpty() && keys.stream().allMatch(key -> values.get(key) != null)) {
             String where = keys.stream().map(key -> profile.quote(key) + " = ?").collect(Collectors.joining(" AND "));
             try (PreparedStatement statement =
                     connection.prepareStatement("SELECT * FROM " + profile.quote(entity) + " WHERE " + where)) {
@@ -1184,7 +1810,7 @@ public final class JdbcAdapter implements Adapter {
                         }
                         if (!currentFields.contains(field.name().toLowerCase(Locale.ROOT))) {
                             String statement =
-                                    "ALTER TABLE " + profile.quote(entity.name()) + " ADD " + fieldSql(field);
+                                    "ALTER TABLE " + profile.quote(entity.name()) + " ADD " + fieldSql(entity, field);
                             statements.add(statement);
                             ChangeRisk risk = field.nullable() || field.generated() == GeneratedValue.NOW
                                     ? ChangeRisk.SAFE
@@ -1283,29 +1909,110 @@ public final class JdbcAdapter implements Adapter {
                     throw new TavaException.Schema(
                             "Unsafe native type override for " + entity.name() + "." + field.name());
                 }
+                validateToken(field.collation(), "collation", entity.name(), field.name());
+                validateToken(field.charset(), "charset", entity.name(), field.name());
+                validateSqlFragment(field.defaultExpression(), "default", entity.name(), field.name());
             }
+            for (IndexDefinition index : entity.indexes()) {
+                for (String field : index.fields()) {
+                    validateToken(index.collation(field), "index collation", entity.name(), index.name());
+                }
+            }
+            for (CheckDefinition check : entity.checks()) {
+                validateSqlFragment(check.expression(), "check", entity.name(), check.name());
+            }
+            validateSqlFragment(profile.tableOptions(entity), "tableOptions", entity.name(), null);
+        }
+    }
+
+    private static void validateToken(
+            @Nullable String token, String kind, String entityName, @Nullable String fieldName) {
+        if (token == null) return;
+        if (!token.matches(SAFE_IDENTIFIER_TOKEN)) {
+            throw new TavaException.Schema("Unsafe " + kind + " for " + entityName + "." + fieldName);
+        }
+    }
+
+    private static void validateSqlFragment(
+            @Nullable String fragment, String kind, String entityName, @Nullable String memberName) {
+        if (fragment == null) return;
+        if (fragment.indexOf(';') >= 0
+                || fragment.indexOf('\0') >= 0
+                || fragment.contains("--")
+                || fragment.contains("/*")) {
+            throw new TavaException.Schema(
+                    "Unsafe " + kind + " for " + entityName + (memberName == null ? "" : "." + memberName));
         }
     }
 
     private String createEntity(EntityDefinition entity) {
-        String fields = entity.fields().stream().map(this::fieldSql).collect(Collectors.joining(", "));
-        List<String> identities = entity.fields().stream()
-                .filter(FieldDefinition::identity)
-                .map(field -> profile.quote(field.name()))
-                .toList();
-        if (!identities.isEmpty()) fields += ", PRIMARY KEY (" + String.join(", ", identities) + ")";
-        return "CREATE TABLE " + (profile.supportsIfNotExists() ? "IF NOT EXISTS " : "") + profile.quote(entity.name())
-                + " (" + fields + ")";
+        StringBuilder body = new StringBuilder(
+                entity.fields().stream().map(field -> fieldSql(entity, field)).collect(Collectors.joining(", ")));
+        boolean hasInlinePk = entity.fields().stream().anyMatch(field -> profile.inlinePrimaryKey(entity, field));
+        if (!hasInlinePk) {
+            List<String> identities = entity.fields().stream()
+                    .filter(FieldDefinition::identity)
+                    .map(field -> profile.quote(field.name()))
+                    .toList();
+            if (!identities.isEmpty())
+                body.append(", PRIMARY KEY (")
+                        .append(String.join(", ", identities))
+                        .append(')');
+        }
+        for (CheckDefinition check : entity.checks()) {
+            body.append(", ");
+            if (check.name() != null)
+                body.append("CONSTRAINT ").append(profile.quote(check.name())).append(' ');
+            body.append("CHECK (").append(check.expression()).append(')');
+        }
+        for (ForeignKeyDefinition fk : entity.foreignKeys()) {
+            body.append(", CONSTRAINT ")
+                    .append(profile.quote(fk.name()))
+                    .append(" FOREIGN KEY (")
+                    .append(fk.fields().stream().map(profile::quote).collect(Collectors.joining(", ")))
+                    .append(") REFERENCES ")
+                    .append(profile.quote(fk.targetEntity()))
+                    .append(" (")
+                    .append(fk.targetFields().stream().map(profile::quote).collect(Collectors.joining(", ")))
+                    .append(')');
+            if (fk.onDelete() != ReferentialAction.NO_ACTION) {
+                body.append(" ON DELETE ").append(fk.onDelete().sql());
+            }
+            if (fk.onUpdate() != ReferentialAction.NO_ACTION) {
+                body.append(" ON UPDATE ").append(fk.onUpdate().sql());
+            }
+        }
+        StringBuilder sql = new StringBuilder("CREATE TABLE ")
+                .append(profile.supportsIfNotExists() ? "IF NOT EXISTS " : "")
+                .append(profile.quote(entity.name()))
+                .append(" (")
+                .append(body)
+                .append(')');
+        String options = profile.tableOptions(entity);
+        if (options != null && !options.isBlank()) {
+            sql.append(' ').append(options);
+        }
+        return sql.toString();
     }
 
-    private String fieldSql(FieldDefinition field) {
+    private String fieldSql(EntityDefinition entity, FieldDefinition field) {
         String nativeType = nativeType(field);
         StringBuilder sql = new StringBuilder(profile.quote(field.name()))
                 .append(' ')
                 .append(nativeType == null ? profile.type(field) : nativeType);
+        String charset = field.charset();
+        if (charset != null && !charset.isBlank()) sql.append(profile.charsetClause(charset));
+        String collation = field.collation();
+        if (collation != null && !collation.isBlank()) sql.append(profile.collationClause(collation));
         String identity = profile.identityClause(field);
         if (!identity.isBlank()) sql.append(' ').append(identity);
-        if (field.generated() == GeneratedValue.NOW) sql.append(" DEFAULT CURRENT_TIMESTAMP");
+        if (field.generated() == GeneratedValue.NOW) {
+            sql.append(" DEFAULT CURRENT_TIMESTAMP");
+        } else {
+            String defaultExpr = field.defaultExpression();
+            if (defaultExpr != null && !defaultExpr.isBlank())
+                sql.append(" DEFAULT ").append(defaultExpr);
+        }
         if (!field.nullable()) sql.append(" NOT NULL");
         if (field.unique()) sql.append(" UNIQUE");
         return sql.toString();
@@ -1319,9 +2026,21 @@ public final class JdbcAdapter implements Adapter {
     }
 
     private String createIndex(String entity, IndexDefinition index) {
-        return "CREATE " + (index.unique() ? "UNIQUE " : "") + "INDEX " + profile.quote(index.name())
-                + " ON " + profile.quote(entity) + " ("
-                + index.fields().stream().map(profile::quote).collect(Collectors.joining(", ")) + ")";
+        String columns = index.fields().stream()
+                .map(field -> {
+                    StringBuilder part = new StringBuilder(profile.quote(field));
+                    String collation = index.collation(field);
+                    if (collation != null && !collation.isBlank()) {
+                        part.append(profile.indexCollationClause(collation));
+                    }
+                    if (index.direction(field) == Sort.Direction.DESC) {
+                        part.append(" DESC");
+                    }
+                    return part.toString();
+                })
+                .collect(Collectors.joining(", "));
+        return "CREATE " + (index.unique() ? "UNIQUE " : "") + "INDEX " + profile.quote(index.name()) + " ON "
+                + profile.quote(entity) + " (" + columns + ")";
     }
 
     private void execute(List<String> statements) {
@@ -1339,6 +2058,7 @@ public final class JdbcAdapter implements Adapter {
             } finally {
                 c.setAutoCommit(previous);
             }
+            tableCache.clear();
         } catch (SQLException e) {
             throw new TavaException.Schema("Apply JDBC schema plan", e);
         }
@@ -1350,13 +2070,20 @@ public final class JdbcAdapter implements Adapter {
     }
 
     private String predicateSql(Predicate predicate, List<Object> parameters) {
+        return predicateSql(predicate, parameters, "");
+    }
+
+    private String predicateSql(Predicate predicate, List<Object> parameters, String tablePrefix) {
+        if (predicate instanceof Predicate.Not not) {
+            return "NOT (" + predicateSql(not.predicate(), parameters, tablePrefix) + ")";
+        }
         if (predicate instanceof Predicate.Comparison comparison) {
-            String field = profile.quote(comparison.field());
+            String field = tablePrefix + profile.quote(comparison.field());
             if (comparison.operator() == Predicate.Operator.IS_NULL) return field + " IS NULL";
             if (comparison.operator() == Predicate.Operator.IS_NOT_NULL) return field + " IS NOT NULL";
             if (comparison.value() == null) {
                 return switch (comparison.operator()) {
-                    case EQ -> field + " IS NULL";
+                    case EQ, EQ_IGNORE_CASE -> field + " IS NULL";
                     case NE -> field + " IS NOT NULL";
                     default ->
                         throw new TavaException.Capability(
@@ -1377,6 +2104,18 @@ public final class JdbcAdapter implements Adapter {
                                 : comparison.value() + "%");
                 return field + " LIKE ?";
             }
+            if (comparison.operator() == Predicate.Operator.CONTAINS_IGNORE_CASE
+                    || comparison.operator() == Predicate.Operator.STARTS_WITH_IGNORE_CASE) {
+                parameters.add(
+                        comparison.operator() == Predicate.Operator.CONTAINS_IGNORE_CASE
+                                ? "%" + comparison.value() + "%"
+                                : comparison.value() + "%");
+                return profile.ignoreCaseLike(field);
+            }
+            if (comparison.operator() == Predicate.Operator.EQ_IGNORE_CASE) {
+                parameters.add(comparison.value());
+                return profile.ignoreCaseEquals(field);
+            }
             parameters.add(comparison.value());
             String operator = switch (comparison.operator()) {
                 case EQ -> "=";
@@ -1391,7 +2130,7 @@ public final class JdbcAdapter implements Adapter {
         }
         if (predicate instanceof Predicate.Junction junction) {
             return junction.predicates().stream()
-                    .map(value -> "(" + predicateSql(value, parameters) + ")")
+                    .map(value -> "(" + predicateSql(value, parameters, tablePrefix) + ")")
                     .collect(Collectors.joining(junction.and() ? " AND " : " OR "));
         }
         return "1 = 1";

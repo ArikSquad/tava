@@ -71,6 +71,24 @@ public record MutationResult(
     }
 
     /**
+     * Reports whether the mutation deleted records.
+     *
+     * @return {@code true} if the outcome is {@link Outcome#DELETED}
+     */
+    public boolean deleted() {
+        return outcome == Outcome.DELETED;
+    }
+
+    /**
+     * Reports whether no records were changed.
+     *
+     * @return {@code true} if the outcome is {@link Outcome#UNCHANGED}
+     */
+    public boolean unchanged() {
+        return outcome == Outcome.UNCHANGED;
+    }
+
+    /**
      * Reports whether the outcome or conflict count indicates a conflict.
      *
      * @return {@code true} if the outcome is {@link Outcome#CONFLICT} or the conflict count is positive

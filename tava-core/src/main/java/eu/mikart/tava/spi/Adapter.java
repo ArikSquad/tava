@@ -1,6 +1,7 @@
 package eu.mikart.tava.spi;
 
 import eu.mikart.tava.capability.Capabilities;
+import java.util.function.Function;
 import org.jetbrains.annotations.NotNull;
 
 /** Provides the services and metadata for one storage adapter. */
@@ -52,6 +53,18 @@ public interface Adapter extends AutoCloseable {
      */
     default @NotNull TransactionManager transactions() {
         return TransactionManager.unsupported();
+    }
+
+    /**
+     * Runs a callback with a connection-reusing session store without starting a write transaction.
+     *
+     * @param <R> result type
+     * @param readOnly whether the session is intended for read-only work
+     * @param callback work to execute with the session-scoped store
+     * @return callback result
+     */
+    default <R> R session(boolean readOnly, @NotNull Function<EntityStore, R> callback) {
+        return callback.apply(entities());
     }
 
     /** Closes adapter resources. */

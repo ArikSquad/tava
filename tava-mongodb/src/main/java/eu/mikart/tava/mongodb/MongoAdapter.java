@@ -214,12 +214,30 @@ final class MongoAdapter implements Adapter {
             for (int i = 0; i < aggregation.metrics().size(); i++) {
                 var metric = aggregation.metrics().get(i);
                 Object source = "$" + metric.field();
+                Object aggExpr = metric.filter() == null || metric.filter() instanceof Predicate.All
+                        ? null
+                        : aggCondition(metric.filter());
                 Document accumulator = switch (metric.operation()) {
-                    case COUNT -> new Document("$sum", 1L);
-                    case SUM -> new Document("$sum", source);
-                    case AVG -> new Document("$avg", source);
-                    case MIN -> new Document("$min", source);
-                    case MAX -> new Document("$max", source);
+                    case COUNT ->
+                        aggExpr == null
+                                ? new Document("$sum", 1L)
+                                : new Document("$sum", new Document("$cond", List.of(aggExpr, 1L, 0L)));
+                    case SUM ->
+                        aggExpr == null
+                                ? new Document("$sum", source)
+                                : new Document("$sum", new Document("$cond", Arrays.asList(aggExpr, source, null)));
+                    case AVG ->
+                        aggExpr == null
+                                ? new Document("$avg", source)
+                                : new Document("$avg", new Document("$cond", Arrays.asList(aggExpr, source, null)));
+                    case MIN ->
+                        aggExpr == null
+                                ? new Document("$min", source)
+                                : new Document("$min", new Document("$cond", Arrays.asList(aggExpr, source, null)));
+                    case MAX ->
+                        aggExpr == null
+                                ? new Document("$max", source)
+                                : new Document("$max", new Document("$cond", Arrays.asList(aggExpr, source, null)));
                 };
                 group.append("metric" + i, accumulator);
             }
@@ -355,11 +373,13 @@ final class MongoAdapter implements Adapter {
             Document sort = new Document();
             order.forEach(value -> sort.append(value.field(), value.direction() == Sort.Direction.ASC ? 1 : -1));
             int requested = query.limit() == 0 ? OperationContext.options().defaultPageSize() : query.limit();
-            List<Document> documents = result.sort(sort).limit(requested + 1).into(new ArrayList<>());
+            var paged = result.sort(sort);
+            if (query.offset() > 0) paged = paged.skip(query.offset());
+            List<Document> documents = paged.limit(requested + 1).into(new ArrayList<>());
             boolean more = documents.size() > requested;
             if (more) documents.removeLast();
             String cursor = null;
-            if (more) {
+            if (more && query.offset() == 0) {
                 Document last = documents.getLast();
                 List<String> values = order.stream()
                         .map(value -> new Document("value", last.get(value.field()))
@@ -494,6 +514,11 @@ final class MongoAdapter implements Adapter {
                     .forEach((field, operation) -> changes.add(
                             switch (operation.kind()) {
                                 case INCREMENT -> Updates.inc(field, (Number) operation.value());
+                                case MAX -> Updates.max(field, writeValue(operation.value()));
+                                case MIN -> Updates.min(field, writeValue(operation.value()));
+                                case SET_IF_NULL ->
+                                    throw new TavaException.Capability(
+                                            "MongoDB does not support SET_IF_NULL database-side mutations");
                                 case APPEND_IF_ABSENT, APPEND -> Updates.addToSet(field, writeValue(operation.value()));
                                 case REMOVE -> Updates.pull(field, writeValue(operation.value()));
                             }));
@@ -1063,8 +1088,59 @@ final class MongoAdapter implements Adapter {
         return value;
     }
 
+    private Document aggCondition(Predicate predicate) {
+        if (predicate instanceof Predicate.Not not) return new Document("$not", List.of(aggCondition(not.predicate())));
+        if (predicate instanceof Predicate.Comparison(String field, Predicate.Operator operator, Object rawValue)) {
+            Object value = writeValue(rawValue);
+            String ref = "$" + field;
+            return switch (operator) {
+                case EQ -> new Document("$eq", Arrays.asList(ref, value));
+                case NE -> new Document("$ne", Arrays.asList(ref, value));
+                case LT -> new Document("$lt", Arrays.asList(ref, value));
+                case LTE -> new Document("$lte", Arrays.asList(ref, value));
+                case GT -> new Document("$gt", Arrays.asList(ref, value));
+                case GTE -> new Document("$gte", Arrays.asList(ref, value));
+                case IN -> new Document("$in", Arrays.asList(ref, value));
+                case IS_NULL ->
+                    new Document("$eq", Arrays.asList(new Document("$ifNull", Arrays.asList(ref, null)), null));
+                case IS_NOT_NULL ->
+                    new Document("$ne", Arrays.asList(new Document("$ifNull", Arrays.asList(ref, null)), null));
+                case CONTAINS ->
+                    new Document(
+                            "$regexMatch", new Document("input", ref).append("regex", Pattern.quote(value.toString())));
+                case STARTS_WITH ->
+                    new Document(
+                            "$regexMatch",
+                            new Document("input", ref).append("regex", "^" + Pattern.quote(value.toString())));
+                case EQ_IGNORE_CASE ->
+                    new Document(
+                            "$regexMatch",
+                            new Document("input", ref)
+                                    .append("regex", "^" + Pattern.quote(value.toString()) + "$")
+                                    .append("options", "i"));
+                case CONTAINS_IGNORE_CASE ->
+                    new Document(
+                            "$regexMatch",
+                            new Document("input", ref)
+                                    .append("regex", Pattern.quote(value.toString()))
+                                    .append("options", "i"));
+                case STARTS_WITH_IGNORE_CASE ->
+                    new Document(
+                            "$regexMatch",
+                            new Document("input", ref)
+                                    .append("regex", "^" + Pattern.quote(value.toString()))
+                                    .append("options", "i"));
+            };
+        }
+        Predicate.Junction junction = (Predicate.Junction) predicate;
+        return new Document(
+                junction.and() ? "$and" : "$or",
+                junction.predicates().stream().map(this::aggCondition).toList());
+    }
+
     private Bson filter(Predicate predicate) {
         if (predicate == null || predicate instanceof Predicate.All) return new Document();
+        if (predicate instanceof Predicate.Not not) return new Document("$nor", List.of(filter(not.predicate())));
         if (predicate instanceof Predicate.Comparison(String field, Predicate.Operator operator, Object value1)) {
             value1 = writeValue(value1);
             return switch (operator) {
@@ -1077,6 +1153,18 @@ final class MongoAdapter implements Adapter {
                 case IN -> new Document(field, new Document("$in", value1));
                 case CONTAINS -> new Document(field, new Document("$regex", Pattern.quote(value1.toString())));
                 case STARTS_WITH -> new Document(field, new Document("$regex", "^" + Pattern.quote(value1.toString())));
+                case EQ_IGNORE_CASE ->
+                    value1 == null
+                            ? new Document(field, null)
+                            : new Document(
+                                    field,
+                                    Pattern.compile(
+                                            "^" + Pattern.quote(value1.toString()) + "$", Pattern.CASE_INSENSITIVE));
+                case CONTAINS_IGNORE_CASE ->
+                    new Document(field, Pattern.compile(Pattern.quote(value1.toString()), Pattern.CASE_INSENSITIVE));
+                case STARTS_WITH_IGNORE_CASE ->
+                    new Document(
+                            field, Pattern.compile("^" + Pattern.quote(value1.toString()), Pattern.CASE_INSENSITIVE));
                 case IS_NULL -> new Document(field, null);
                 case IS_NOT_NULL -> new Document(field, new Document("$ne", null));
             };

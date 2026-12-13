@@ -13,9 +13,11 @@ import eu.mikart.tava.query.Pages;
 import eu.mikart.tava.query.Predicate;
 import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.QueryDiagnostics;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /** Executes entity reads and writes for an adapter. */
 public interface EntityStore {
@@ -103,6 +105,18 @@ public interface EntityStore {
     }
 
     /**
+     * Runs parameterized SQL DML (insert, update, delete, or merge) and returns the affected row count.
+     *
+     * @param sql SQL statement with JDBC parameter markers
+     * @param parameters values bound in marker order
+     * @return number of affected rows
+     * @throws Capability if the adapter does not support SQL execution
+     */
+    default long executeSql(String sql, List<?> parameters) {
+        throw new Capability("Adapter does not support SQL execution");
+    }
+
+    /**
      * Inserts records in input order.
      *
      * <p>The default implementation inserts one record at a time and may leave earlier records stored if a later insert
@@ -154,6 +168,31 @@ public interface EntityStore {
                 Pages.stream(Query.builder().where(predicate).limit(1).build(), query -> find(entity, query))) {
             return stream.findFirst();
         }
+    }
+
+    /**
+     * Finds at most one record matching a query's predicate, projection, sorting, and offset without requiring keyset
+     * cursor serialization.
+     *
+     * @param entity entity name
+     * @param query query specifying filter, projection, sorting, and offset
+     * @return first matching record, if any
+     */
+    default Optional<EntityRecord> findOne(String entity, Query query) {
+        return findOne(entity, query, null);
+    }
+
+    /**
+     * Finds at most one record matching a query with optional source record metadata.
+     *
+     * @param entity entity name
+     * @param query query specifying filter, projection, sorting, and offset
+     * @param sourceType optional source record class
+     * @return first matching record, if any
+     */
+    default Optional<EntityRecord> findOne(String entity, Query query, @Nullable Class<? extends Record> sourceType) {
+        Query single = new Query(query.predicate(), query.projection(), query.sorting(), 1, null, query.offset());
+        return find(entity, single, sourceType).items().stream().findFirst();
     }
 
     /**
@@ -290,5 +329,86 @@ public interface EntityStore {
             @NotNull EntityRecord insert,
             @NotNull Mutation update) {
         throw new Capability("Adapter does not support atomic upsert");
+    }
+
+    /**
+     * Inserts or conditionally updates a record matching an identity.
+     *
+     * @param entity entity name
+     * @param identity condition identifying the record to update
+     * @param insert values to insert when no record matches
+     * @param update mutation applied to a matching record
+     * @param updateCondition optional condition evaluated on conflict before applying the update
+     * @return insert, update, or unchanged outcome
+     * @throws Capability if conditional upsert is unsupported
+     */
+    default @NotNull MutationResult upsert(
+            @NotNull String entity,
+            @NotNull Predicate identity,
+            @NotNull EntityRecord insert,
+            @NotNull Mutation update,
+            @Nullable Predicate updateCondition) {
+        if (updateCondition == null || updateCondition instanceof Predicate.All) {
+            return upsert(entity, identity, insert, update);
+        }
+        throw new Capability("Adapter does not support conditional upsert");
+    }
+
+    /**
+     * Inserts or updates by a unique key, optionally guarding the update with a condition, and returns multiple columns
+     * from the resulting row.
+     *
+     * @param entity entity name
+     * @param key unique key values also present in {@code insert}
+     * @param insert values to insert
+     * @param update mutation applied on conflict
+     * @param updateCondition optional condition evaluated on conflict before applying the update
+     * @param returnColumns columns to return from the inserted or updated row
+     * @return returned column values, or empty if a conditional update condition prevented modification
+     * @throws Capability if conditional/multi-column returning upsert is unsupported
+     */
+    default @NotNull Optional<EntityRecord> upsertReturning(
+            @NotNull String entity,
+            @NotNull Identity key,
+            @NotNull EntityRecord insert,
+            @NotNull Mutation update,
+            @Nullable Predicate updateCondition,
+            @NotNull List<String> returnColumns) {
+        throw new Capability("Adapter does not support upsert returning multiple columns");
+    }
+
+    /**
+     * Attempts inserts for a batch of records in input order, reporting conflicts per record.
+     *
+     * @param entity entity name
+     * @param records records to insert
+     * @return outcomes in input order
+     */
+    default @NotNull List<MutationResult> insertIfAbsent(@NotNull String entity, @NotNull List<EntityRecord> records) {
+        return records.stream().map(record -> insertResult(entity, record)).toList();
+    }
+
+    /**
+     * Upserts a batch of records in input order.
+     *
+     * @param entity entity name
+     * @param identities identity predicates for each item
+     * @param inserts insert values for each item
+     * @param updates update mutations for each item
+     * @return outcomes in input order
+     */
+    default @NotNull List<MutationResult> upsert(
+            @NotNull String entity,
+            @NotNull List<Predicate> identities,
+            @NotNull List<EntityRecord> inserts,
+            @NotNull List<Mutation> updates) {
+        if (identities.size() != inserts.size() || identities.size() != updates.size()) {
+            throw new IllegalArgumentException("Bulk upsert lists must have the same size");
+        }
+        List<MutationResult> results = new ArrayList<>(identities.size());
+        for (int i = 0; i < identities.size(); i++) {
+            results.add(upsert(entity, identities.get(i), inserts.get(i), updates.get(i)));
+        }
+        return List.copyOf(results);
     }
 }

@@ -2,6 +2,7 @@ package eu.mikart.tava.schema;
 
 import java.util.Map;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Schema metadata for one entity field.
@@ -22,6 +23,15 @@ public record FieldDefinition(
         boolean unique,
         @NotNull GeneratedValue generated,
         @NotNull Map<String, Object> settings) {
+    /** Setting key for a column collation (e.g. {@code "NOCASE"}). */
+    public static final String SETTING_COLLATION = "schema.collation";
+
+    /** Setting key for a column character set (e.g. {@code "utf8mb4"}). */
+    public static final String SETTING_CHARSET = "schema.charset";
+
+    /** Setting key for a SQL {@code DEFAULT} expression. */
+    public static final String SETTING_DEFAULT = "schema.default";
+
     /**
      * Creates field metadata and validates its name, type, and identity nullability.
      *
@@ -41,5 +51,35 @@ public record FieldDefinition(
         generated = generated == null ? GeneratedValue.NONE : generated;
         settings = settings == null ? Map.of() : Map.copyOf(settings);
         if (identity && nullable) throw new IllegalArgumentException("identity field cannot be nullable");
+    }
+
+    /**
+     * Returns the declared collation name, or {@code null} when unspecified.
+     *
+     * @return collation name, or {@code null}
+     */
+    public @Nullable String collation() {
+        Object value = settings.get(SETTING_COLLATION);
+        return value == null ? null : value.toString();
+    }
+
+    /**
+     * Returns the declared character set name, or {@code null} when unspecified.
+     *
+     * @return character set name, or {@code null}
+     */
+    public @Nullable String charset() {
+        Object value = settings.get(SETTING_CHARSET);
+        return value == null ? null : value.toString();
+    }
+
+    /**
+     * Returns the declared SQL default expression, or {@code null} when unspecified.
+     *
+     * @return default expression, or {@code null}
+     */
+    public @Nullable String defaultExpression() {
+        Object value = settings.get(SETTING_DEFAULT);
+        return value == null ? null : value.toString();
     }
 }

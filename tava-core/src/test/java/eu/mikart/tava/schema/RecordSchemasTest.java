@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import eu.mikart.tava.processor.EntityFieldsProcessor;
 import eu.mikart.tava.query.FieldRef;
+import eu.mikart.tava.query.Sort;
 import eu.mikart.tava.schema.annotation.*;
 import eu.mikart.tava.schema.plan.ApplyOptions;
 import eu.mikart.tava.schema.plan.ChangeRisk;
@@ -107,6 +108,92 @@ class RecordSchemasTest {
         assertEquals(FieldType.decimal(12, 2), entity.field("balance").type());
         assertEquals("JSONB", entity.field("metadata").settings().get("postgres.type"));
     }
+
+    @Test
+    void generatesCompanionsForPrivateNestedRecords(@TempDir Path directory) throws Exception {
+        var source = directory.resolve("Outer.java");
+        Files.writeString(source, """
+                package sample;
+                public class Outer {
+                    @eu.mikart.tava.schema.annotation.Entity
+                    private record Secret(@eu.mikart.tava.schema.annotation.Identity String id, int score) {}
+                }
+                """);
+        Path outDir = source.getParent();
+        var compiler = ToolProvider.getSystemJavaCompiler();
+        try (var files = compiler.getStandardFileManager(null, null, null)) {
+            var diagnostics = new DiagnosticCollector<JavaFileObject>();
+            String classes = Path.of(FieldRef.class
+                            .getProtectionDomain()
+                            .getCodeSource()
+                            .getLocation()
+                            .toURI())
+                    .toString();
+            var task = compiler.getTask(
+                    null,
+                    files,
+                    diagnostics,
+                    List.of("-classpath", classes, "-d", outDir.toString(), "-s", outDir.toString()),
+                    null,
+                    files.getJavaFileObjects(source));
+            task.setProcessors(List.of(new EntityFieldsProcessor()));
+            assertTrue(task.call(), diagnostics.getDiagnostics().toString());
+        }
+        try (var loader = new URLClassLoader(
+                new URL[] {outDir.toUri().toURL()}, getClass().getClassLoader())) {
+            var generated = loader.loadClass("sample.Outer_SecretFields");
+            var id = (FieldRef<?, ?>) generated.getField("id").get(null);
+            assertEquals("id", id.name());
+            assertEquals(String.class, id.type());
+        }
+    }
+
+    @Test
+    void describesIndexForeignKeyCheckCollationCharsetDefaultAndTableOptions() {
+        EntityDefinition entity = RecordSchemas.describe(AnnotatedVote.class);
+        assertEquals("votes", entity.name());
+        assertEquals("ENGINE=InnoDB", entity.tableOptions());
+        assertEquals(2, entity.indexes().size());
+        IndexDefinition idx = entity.indexes().getFirst();
+        assertEquals("idx_votes_recent", idx.name());
+        assertEquals(List.of("player_name", "votedAt"), idx.fields());
+        assertEquals("NOCASE", idx.collation("player_name"));
+        assertEquals(Sort.Direction.DESC, idx.direction("votedAt"));
+        assertEquals("votes_site_idx", entity.indexes().get(1).name());
+
+        FieldDefinition player = entity.field("player_name");
+        assertEquals("NOCASE", player.collation());
+        assertEquals("utf8mb4", player.charset());
+        assertEquals("0", entity.field("streak").defaultExpression());
+
+        assertEquals(1, entity.checks().size());
+        assertEquals("streak >= 0", entity.checks().getFirst().expression());
+        assertEquals(1, entity.foreignKeys().size());
+        ForeignKeyDefinition fk = entity.foreignKeys().getFirst();
+        assertEquals("accounts", fk.targetEntity());
+        assertEquals(List.of("id"), fk.targetFields());
+        assertEquals(ReferentialAction.CASCADE, fk.onDelete());
+    }
+
+    @Entity("votes")
+    @TableOptions("ENGINE=InnoDB")
+    @Index(
+            name = "idx_votes_recent",
+            fields = {"playerName", "votedAt"},
+            directions = {Sort.Direction.ASC, Sort.Direction.DESC},
+            collations = {"NOCASE"})
+    record AnnotatedVote(
+            @Identity UUID id,
+
+            @ForeignKey(target = Account.class, onDelete = ReferentialAction.CASCADE)
+            UUID accountId,
+
+            @Field("player_name") @Collation("NOCASE") @Charset("utf8mb4")
+            String playerName,
+
+            @Index String site,
+            @Default("0") @Check("streak >= 0") int streak,
+            Instant votedAt) {}
 
     @Test
     void createsSchemaFromConsumerDsl() {
