@@ -6,6 +6,7 @@ import eu.mikart.tava.Tava;
 import eu.mikart.tava.data.EntityRecord;
 import eu.mikart.tava.data.Identity;
 import eu.mikart.tava.data.MutationResult;
+import eu.mikart.tava.jdbc.StatementCache;
 import eu.mikart.tava.query.Aggregation;
 import eu.mikart.tava.query.Mutation;
 import eu.mikart.tava.query.Predicate;
@@ -13,11 +14,36 @@ import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.Sort;
 import eu.mikart.tava.schema.ReferentialAction;
 import eu.mikart.tava.schema.Schema;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 class H2FeaturesTest {
+    @Test
+    void cachedStatementsDiscardAbandonedBatchEntries() throws SQLException {
+        String insert = "INSERT INTO items (id) VALUES (?)";
+        try (var connection = StatementCache.wrap(DriverManager.getConnection("jdbc:h2:mem:" + UUID.randomUUID()), 1);
+                var sql = connection.createStatement()) {
+            sql.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)");
+            try (var statement = connection.prepareStatement(insert)) {
+                statement.setInt(1, 1);
+                statement.addBatch();
+            }
+            try (var statement = connection.prepareStatement(insert)) {
+                statement.setInt(1, 2);
+                statement.addBatch();
+                assertArrayEquals(new int[] {1}, statement.executeBatch());
+            }
+            try (var rows = sql.executeQuery("SELECT id FROM items")) {
+                assertTrue(rows.next());
+                assertEquals(2, rows.getInt(1));
+                assertFalse(rows.next());
+            }
+        }
+    }
+
     @Test
     void supportsH2FallbackBatchUpsertAggregationOffsetAndConstraints() {
         Schema schema = Schema.builder()

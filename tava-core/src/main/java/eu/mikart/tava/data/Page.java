@@ -22,4 +22,14 @@ public record Page<T>(@NotNull List<T> items, @Nullable String nextCursor) {
     public Page {
         items = List.copyOf(items);
     }
+
+    /**
+     * Indicates whether traversal can continue, even when this page has no items.
+     *
+     * @return whether a continuation cursor is available
+     * @since 1.4.1
+     */
+    public boolean hasNext() {
+        return nextCursor != null;
+    }
 }

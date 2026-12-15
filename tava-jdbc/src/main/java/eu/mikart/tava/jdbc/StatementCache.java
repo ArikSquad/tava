@@ -117,13 +117,14 @@ public final class StatementCache {
             return new CachedPreparedStatement(this, key, supplier.get());
         }
 
-        void release(Key key, PreparedStatement statement, boolean broken) {
+        void release(Key key, PreparedStatement statement, boolean broken, boolean batchAdded) {
             if (broken) {
                 closeQuietly(statement);
                 return;
             }
             try {
                 if (statement.isClosed()) return;
+                if (batchAdded) statement.clearBatch();
                 statement.clearParameters();
             } catch (SQLException failure) {
                 closeQuietly(statement);
@@ -169,6 +170,7 @@ public final class StatementCache {
         private final PreparedStatement delegate;
         private boolean returned;
         private boolean broken;
+        private boolean batchAdded;
 
         CachedPreparedStatement(CachingConnection owner, Key key, PreparedStatement delegate) {
             this.owner = owner;
@@ -185,7 +187,7 @@ public final class StatementCache {
         public void close() {
             if (returned) return;
             returned = true;
-            owner.release(key, delegate, broken);
+            owner.release(key, delegate, broken, batchAdded);
         }
 
         @Override
@@ -332,6 +334,7 @@ public final class StatementCache {
 
         @Override
         public void addBatch() throws SQLException {
+            batchAdded = true;
             delegate.addBatch();
         }
 
@@ -607,12 +610,14 @@ public final class StatementCache {
 
         @Override
         public void addBatch(String sql) throws SQLException {
+            batchAdded = true;
             delegate.addBatch(sql);
         }
 
         @Override
         public void clearBatch() throws SQLException {
             delegate.clearBatch();
+            batchAdded = false;
         }
 
         @Override

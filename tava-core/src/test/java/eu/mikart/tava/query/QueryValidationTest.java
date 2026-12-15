@@ -39,6 +39,12 @@ class QueryValidationTest {
     private static final Predicate.Operator GTE = Predicate.Operator.GTE;
 
     @Test
+    void pageContinuationDependsOnCursorEvenForEmptyPages() {
+        assertTrue(new Page<>(List.of(), "next").hasNext());
+        assertFalse(new Page<>(List.of("last"), null).hasNext());
+    }
+
+    @Test
     void rejectsInvalidSorts() {
         assertThrows(IllegalArgumentException.class, () -> Sort.asc(" "));
         assertThrows(IllegalArgumentException.class, () -> new Sort("name", null));
