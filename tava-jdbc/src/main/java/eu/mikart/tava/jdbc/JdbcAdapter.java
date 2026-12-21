@@ -987,9 +987,7 @@ public final class JdbcAdapter implements Adapter {
                     }
                     sql.append(", ").append(String.join(", ", extraColumns));
                 }
-                sql.append(" FROM ")
-                        .append(profile.quote(entity))
-                        .append(profile.tableLockHint(query.lockMode()));
+                sql.append(" FROM ").append(profile.quote(entity)).append(profile.tableLockHint(query.lockMode()));
                 appendWhere(sql, parameters, where);
                 sql.append(" ORDER BY ");
                 sql.append(order.stream()
@@ -1050,8 +1048,10 @@ public final class JdbcAdapter implements Adapter {
                     String projection = query.projection().isEmpty()
                             ? quotedTable + ".*"
                             : query.projection().stream().map(profile::quote).collect(Collectors.joining(", "));
-                    sql.append("(SELECT ").append(projection)
-                            .append(" FROM ").append(quotedTable)
+                    sql.append("(SELECT ")
+                            .append(projection)
+                            .append(" FROM ")
+                            .append(quotedTable)
                             .append(profile.tableLockHint(query.lockMode()));
                     appendWhere(sql, parameters, query.predicate());
                     if (query.limit() > 0 || query.offset() > 0) {

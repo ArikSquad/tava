@@ -259,8 +259,8 @@ public interface JdbcProfile {
     }
 
     /**
-     * Builds a dialect-specific table-level lock hint placed after the table name in {@code FROM} (for example,
-     * SQL Server {@code WITH (UPDLOCK, ROWLOCK)}).
+     * Builds a dialect-specific table-level lock hint placed after the table name in {@code FROM} (for example, SQL
+     * Server {@code WITH (UPDLOCK, ROWLOCK)}).
      *
      * @param mode requested row-locking mode
      * @return SQL fragment (with leading space) or empty string when not used by this dialect

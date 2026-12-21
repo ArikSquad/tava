@@ -155,8 +155,7 @@ public interface EntityStore {
      * @param queries queries to combine
      * @return combined records
      */
-    default @NotNull List<EntityRecord> findUnionAll(
-            final @NotNull String entity, final @NotNull List<Query> queries) {
+    default @NotNull List<EntityRecord> findUnionAll(final @NotNull String entity, final @NotNull List<Query> queries) {
         if (queries.isEmpty()) return List.of();
         List<EntityRecord> combined = new ArrayList<>();
         for (Query query : queries) {
