@@ -25,6 +25,9 @@ public record IndexDefinition(
     /** Prefix in {@link #settings()} for per-column collation name (e.g. {@code "NOCASE"}). */
     public static final String COLLATION_PREFIX = "collation.";
 
+    /** Prefix in {@link #settings()} for per-column functional index expression (e.g. {@code "LOWER(name)"}). */
+    public static final String EXPRESSION_PREFIX = "expression.";
+
     /**
      * Creates index metadata and validates its name and field list.
      *
@@ -61,6 +64,19 @@ public record IndexDefinition(
      */
     public @Nullable String collation(final @NotNull String field) {
         Object value = settings.get(COLLATION_PREFIX + field);
+        if (value == null) return null;
+        String text = value.toString();
+        return text.isBlank() ? null : text;
+    }
+
+    /**
+     * Returns the configured functional/expression index SQL for the named field, or {@code null} if unspecified.
+     *
+     * @param field indexed field name
+     * @return SQL expression, or {@code null}
+     */
+    public @Nullable String expression(final @NotNull String field) {
+        Object value = settings.get(EXPRESSION_PREFIX + field);
         if (value == null) return null;
         String text = value.toString();
         return text.isBlank() ? null : text;

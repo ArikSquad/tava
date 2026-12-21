@@ -144,6 +144,28 @@ public interface EntityStore {
     Page<EntityRecord> find(@NotNull String entity, @NotNull Query query);
 
     /**
+     * Executes multiple queries against the same entity and combines all returned records with {@code UNION ALL}
+     * semantics (preserving duplicates).
+     *
+     * <p>The default implementation executes each query sequentially and concatenates the results so every adapter
+     * supports this method universally. JDBC adapters override this to issue a single parameterized {@code UNION ALL}
+     * query.
+     *
+     * @param entity entity name
+     * @param queries queries to combine
+     * @return combined records
+     */
+    default @NotNull List<EntityRecord> findUnionAll(
+            final @NotNull String entity, final @NotNull List<Query> queries) {
+        if (queries.isEmpty()) return List.of();
+        List<EntityRecord> combined = new ArrayList<>();
+        for (Query query : queries) {
+            combined.addAll(find(entity, query).items());
+        }
+        return List.copyOf(combined);
+    }
+
+    /**
      * Finds a page with the source record type available for query validation.
      *
      * @param entity entity name

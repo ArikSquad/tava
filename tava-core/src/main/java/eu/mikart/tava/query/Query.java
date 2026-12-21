@@ -17,6 +17,7 @@ import org.jetbrains.annotations.Range;
  * @param limit maximum records returned, with zero selecting the adapter default
  * @param cursor opaque continuation token returned by the previous page
  * @param offset zero-based number of matching records to skip before returning results
+ * @param lockMode optional row-locking mode applied when reading matching records
  */
 public record Query(
         @NotNull Predicate predicate,
@@ -24,9 +25,20 @@ public record Query(
         @NotNull List<Sort> sorting,
         @Range(from = 0, to = Integer.MAX_VALUE - 1) int limit,
         @Nullable String cursor,
-        @Range(from = 0, to = Integer.MAX_VALUE - 1) int offset) {
+        @Range(from = 0, to = Integer.MAX_VALUE - 1) int offset,
+        @NotNull LockMode lockMode) {
+    /** Row-locking hint applied to query reads inside a transaction. */
+    public enum LockMode {
+        /** No row-level locking. */
+        NONE,
+        /** Acquires an exclusive row lock ({@code FOR UPDATE}). */
+        FOR_UPDATE,
+        /** Acquires a shared row lock ({@code FOR SHARE}). */
+        FOR_SHARE
+    }
+
     /**
-     * Creates a query without a continuation cursor or offset.
+     * Creates a query without a continuation cursor, offset, or lock mode.
      *
      * @param predicate filter applied to each page
      * @param projection fields returned for each record
@@ -39,11 +51,11 @@ public record Query(
             @NotNull List<String> projection,
             @NotNull List<Sort> sorting,
             @Range(from = 0, to = Integer.MAX_VALUE - 1) int limit) {
-        this(predicate, projection, sorting, limit, null, 0);
+        this(predicate, projection, sorting, limit, null, 0, LockMode.NONE);
     }
 
     /**
-     * Creates a query without an offset.
+     * Creates a query without an offset or lock mode.
      *
      * @param predicate filter applied to each page
      * @param projection fields returned for each record, or empty for all fields
@@ -57,7 +69,27 @@ public record Query(
             @NotNull List<Sort> sorting,
             @Range(from = 0, to = Integer.MAX_VALUE - 1) int limit,
             @Nullable String cursor) {
-        this(predicate, projection, sorting, limit, cursor, 0);
+        this(predicate, projection, sorting, limit, cursor, 0, LockMode.NONE);
+    }
+
+    /**
+     * Creates a query without a lock mode.
+     *
+     * @param predicate filter applied to each page
+     * @param projection fields returned for each record, or empty for all fields
+     * @param sorting requested order before unique identity fields are appended
+     * @param limit maximum records returned, with zero selecting the adapter default
+     * @param cursor opaque continuation token returned by the previous page
+     * @param offset zero-based number of matching records to skip
+     */
+    public Query(
+            @NotNull Predicate predicate,
+            @NotNull List<String> projection,
+            @NotNull List<Sort> sorting,
+            @Range(from = 0, to = Integer.MAX_VALUE - 1) int limit,
+            @Nullable String cursor,
+            @Range(from = 0, to = Integer.MAX_VALUE - 1) int offset) {
+        this(predicate, projection, sorting, limit, cursor, offset, LockMode.NONE);
     }
 
     /**
@@ -69,11 +101,13 @@ public record Query(
      * @param limit maximum records returned, with zero selecting the adapter default
      * @param cursor opaque continuation token returned by the previous page
      * @param offset zero-based number of matching records to skip
+     * @param lockMode row-locking hint applied when reading matching records
      */
     public Query {
         predicate = predicate == null ? Predicate.all() : predicate;
         projection = projection == null ? List.of() : List.copyOf(projection);
         sorting = sorting == null ? List.of() : List.copyOf(sorting);
+        lockMode = lockMode == null ? LockMode.NONE : lockMode;
         if (limit < 0 || limit == Integer.MAX_VALUE)
             throw new IllegalArgumentException("limit must be between 0 and Integer.MAX_VALUE - 1");
         if (offset < 0 || offset == Integer.MAX_VALUE)
@@ -107,7 +141,7 @@ public record Query(
      * @return continued query
      */
     public Query withCursor(@Nullable String token) {
-        return new Query(predicate, projection, sorting, limit, token, 0);
+        return new Query(predicate, projection, sorting, limit, token, 0, lockMode);
     }
 
     /**
@@ -117,7 +151,17 @@ public record Query(
      * @return offset query
      */
     public Query withOffset(@Range(from = 0, to = Integer.MAX_VALUE - 1) int value) {
-        return new Query(predicate, projection, sorting, limit, null, value);
+        return new Query(predicate, projection, sorting, limit, null, value, lockMode);
+    }
+
+    /**
+     * Copies this query with a row-locking mode.
+     *
+     * @param mode row-locking mode
+     * @return query with the requested lock mode
+     */
+    public Query withLockMode(@NotNull LockMode mode) {
+        return new Query(predicate, projection, sorting, limit, cursor, offset, mode);
     }
 
     /** Configures a query request. */
@@ -128,6 +172,7 @@ public record Query(
         private int limit;
         private String cursor;
         private int offset;
+        private LockMode lockMode = LockMode.NONE;
 
         /** Creates a query builder with default options. */
         public Builder() {}
@@ -215,12 +260,33 @@ public record Query(
         }
 
         /**
+         * Sets the row-locking mode for this query.
+         *
+         * @param mode row-locking mode
+         * @return this builder
+         */
+        public @NotNull Builder lockMode(final @NotNull LockMode mode) {
+            this.lockMode = mode == null ? LockMode.NONE : mode;
+            return this;
+        }
+
+        /**
+         * Requests an exclusive row lock ({@code FOR UPDATE}) on matching records.
+         *
+         * @return this builder
+         */
+        public @NotNull Builder forUpdate() {
+            this.lockMode = LockMode.FOR_UPDATE;
+            return this;
+        }
+
+        /**
          * Builds the immutable query request.
          *
          * @return query request
          */
         public @NotNull Query build() {
-            return new Query(predicate, projection, sorting, limit, cursor, offset);
+            return new Query(predicate, projection, sorting, limit, cursor, offset, lockMode);
         }
     }
 }

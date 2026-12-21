@@ -987,7 +987,9 @@ public final class JdbcAdapter implements Adapter {
                     }
                     sql.append(", ").append(String.join(", ", extraColumns));
                 }
-                sql.append(" FROM ").append(profile.quote(entity));
+                sql.append(" FROM ")
+                        .append(profile.quote(entity))
+                        .append(profile.tableLockHint(query.lockMode()));
                 appendWhere(sql, parameters, where);
                 sql.append(" ORDER BY ");
                 sql.append(order.stream()
@@ -998,6 +1000,7 @@ public final class JdbcAdapter implements Adapter {
                         .collect(Collectors.joining(", ")));
                 int requested = query.limit() == 0 ? OperationContext.options().defaultPageSize() : query.limit();
                 sql.append(profile.pagination(requested + 1, query.offset()));
+                sql.append(profile.lockClause(query.lockMode()));
                 try (PreparedStatement statement = connection.prepareStatement(sql.toString())) {
                     bind(statement, parameters);
                     try (ResultSet rs = statement.executeQuery()) {
@@ -1028,6 +1031,50 @@ public final class JdbcAdapter implements Adapter {
                 }
             } catch (SQLException failure) {
                 throw data("Query " + entity, failure);
+            }
+        }
+
+        @Override
+        public @NotNull List<EntityRecord> findUnionAll(
+                final @NotNull String entity, final @NotNull List<Query> queries) {
+            if (queries.isEmpty()) return List.of();
+            if (queries.size() == 1) return find(entity, queries.getFirst()).items();
+            try (Lease lease = lease()) {
+                Connection connection = lease.connection;
+                List<Object> parameters = new ArrayList<>();
+                String quotedTable = profile.quote(entity);
+                StringBuilder sql = new StringBuilder();
+                for (int i = 0; i < queries.size(); i++) {
+                    if (i > 0) sql.append(" UNION ALL ");
+                    Query query = queries.get(i);
+                    String projection = query.projection().isEmpty()
+                            ? quotedTable + ".*"
+                            : query.projection().stream().map(profile::quote).collect(Collectors.joining(", "));
+                    sql.append("(SELECT ").append(projection)
+                            .append(" FROM ").append(quotedTable)
+                            .append(profile.tableLockHint(query.lockMode()));
+                    appendWhere(sql, parameters, query.predicate());
+                    if (query.limit() > 0 || query.offset() > 0) {
+                        int requested =
+                                query.limit() == 0 ? OperationContext.options().defaultPageSize() : query.limit();
+                        sql.append(profile.pagination(requested, query.offset()));
+                    }
+                    sql.append(profile.lockClause(query.lockMode())).append(')');
+                }
+                try (PreparedStatement statement = connection.prepareStatement(sql.toString())) {
+                    bind(statement, parameters);
+                    try (ResultSet rs = statement.executeQuery()) {
+                        ResultSetMetaData metadata = rs.getMetaData();
+                        int columns = metadata.getColumnCount();
+                        List<EntityRecord> records = new ArrayList<>();
+                        while (rs.next()) {
+                            records.add(readRecord(rs, metadata, columns));
+                        }
+                        return List.copyOf(records);
+                    }
+                }
+            } catch (SQLException failure) {
+                throw data("UnionAll query " + entity, failure);
             }
         }
 
@@ -2028,7 +2075,11 @@ public final class JdbcAdapter implements Adapter {
     private String createIndex(String entity, IndexDefinition index) {
         String columns = index.fields().stream()
                 .map(field -> {
-                    StringBuilder part = new StringBuilder(profile.quote(field));
+                    String expression = index.expression(field);
+                    String base = expression != null && !expression.isBlank()
+                            ? (expression.trim().startsWith("(") ? expression.trim() : "(" + expression.trim() + ")")
+                            : profile.quote(field);
+                    StringBuilder part = new StringBuilder(base);
                     String collation = index.collation(field);
                     if (collation != null && !collation.isBlank()) {
                         part.append(profile.indexCollationClause(collation));

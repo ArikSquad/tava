@@ -120,6 +120,20 @@ public final class SqlServer {
             };
         }
 
+        @Override
+        public @NotNull String lockClause(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+            return "";
+        }
+
+        @Override
+        public @NotNull String tableLockHint(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+            return switch (mode) {
+                case NONE -> "";
+                case FOR_UPDATE -> " WITH (UPDLOCK, ROWLOCK)";
+                case FOR_SHARE -> " WITH (HOLDLOCK)";
+            };
+        }
+
         private String renameTarget(String identifier) {
             if (!validIdentifier(identifier)) throw new IllegalArgumentException("Invalid identifier: " + identifier);
             return unicodeLiteral(identifier);

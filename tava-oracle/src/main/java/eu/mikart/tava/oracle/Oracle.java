@@ -129,5 +129,10 @@ public final class Oracle {
             if (!nullable) return quotedField + " " + direction;
             return quotedField + " " + direction + (direction == Sort.Direction.ASC ? " NULLS FIRST" : " NULLS LAST");
         }
+
+        @Override
+        public @NotNull String lockClause(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+            return mode == eu.mikart.tava.query.Query.LockMode.FOR_UPDATE ? " FOR UPDATE" : "";
+        }
     }
 }

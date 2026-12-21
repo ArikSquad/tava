@@ -51,4 +51,12 @@ public @interface Index {
      * @return collation names per indexed column
      */
     String[] collations() default {};
+
+    /**
+     * Returns per-column SQL expressions matching {@link #fields()} for functional/expression indexes (for example
+     * {@code "LOWER(player_name)"}). Empty entries index the column directly.
+     *
+     * @return SQL expressions per indexed column
+     */
+    String[] expressions() default {};
 }

@@ -359,5 +359,11 @@ public final class Sqlite {
         public boolean retryableWrite(SQLException failure) {
             return failure.getErrorCode() == 5 || failure.getErrorCode() == 6;
         }
+
+        @Override
+        public @NotNull String lockClause(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+            // SQLite does not support FOR UPDATE / FOR SHARE; write locking is transaction-scoped.
+            return "";
+        }
     }
 }

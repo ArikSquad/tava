@@ -379,6 +379,22 @@ public final class EntityBuilder {
             return this;
         }
 
+        /**
+         * Adds a functional/expression index entry bound to a logical field name.
+         *
+         * @param field field name identifying this index entry
+         * @param expression SQL expression (for example {@code "LOWER(player_name)"})
+         * @return this builder
+         */
+        public IndexBuilder expression(String field, String expression) {
+            Objects.requireNonNull(field, "field");
+            Objects.requireNonNull(expression, "expression");
+            if (expression.isBlank()) throw new IllegalArgumentException("index expression must not be blank");
+            fields.add(field);
+            settings.put(IndexDefinition.EXPRESSION_PREFIX + field, expression);
+            return this;
+        }
+
         private IndexDefinition build() {
             return new IndexDefinition(name, fields, unique, settings);
         }

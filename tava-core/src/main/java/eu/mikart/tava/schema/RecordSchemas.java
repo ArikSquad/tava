@@ -120,6 +120,10 @@ public final class RecordSchemas {
         if (collations.length > resolvedFields.size()) {
             throw new IllegalArgumentException("@Index collations() cannot exceed fields() count");
         }
+        String[] expressions = annotation.expressions();
+        if (expressions.length > resolvedFields.size()) {
+            throw new IllegalArgumentException("@Index expressions() cannot exceed fields() count");
+        }
         Map<String, Object> indexSettings = new LinkedHashMap<>();
         for (int i = 0; i < directions.length; i++) {
             if (directions[i] == Sort.Direction.DESC) {
@@ -129,6 +133,11 @@ public final class RecordSchemas {
         for (int i = 0; i < collations.length; i++) {
             if (collations[i] != null && !collations[i].isBlank()) {
                 indexSettings.put(IndexDefinition.COLLATION_PREFIX + resolvedFields.get(i), collations[i]);
+            }
+        }
+        for (int i = 0; i < expressions.length; i++) {
+            if (expressions[i] != null && !expressions[i].isBlank()) {
+                indexSettings.put(IndexDefinition.EXPRESSION_PREFIX + resolvedFields.get(i), expressions[i]);
             }
         }
         String indexName = annotation.name().isBlank()

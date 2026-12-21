@@ -45,6 +45,25 @@ public final class TypedQuery<R extends Record> {
     }
 
     /**
+     * Copies this query with a row-locking mode.
+     *
+     * @param mode row-locking mode
+     * @return query with the requested lock mode
+     */
+    public TypedQuery<R> withLockMode(Query.LockMode mode) {
+        return new TypedQuery<>(query.withLockMode(mode));
+    }
+
+    /**
+     * Copies this query with {@link Query.LockMode#FOR_UPDATE}.
+     *
+     * @return locking query
+     */
+    public TypedQuery<R> forUpdate() {
+        return withLockMode(Query.LockMode.FOR_UPDATE);
+    }
+
+    /**
      * Creates a builder for the supplied record type.
      *
      * @param <R> owning record type
@@ -175,6 +194,27 @@ public final class TypedQuery<R extends Record> {
          */
         public Builder<R> offset(int offset) {
             builder.offset(offset);
+            return this;
+        }
+
+        /**
+         * Sets the row-locking mode for this query.
+         *
+         * @param mode row-locking mode
+         * @return this builder
+         */
+        public Builder<R> lockMode(Query.LockMode mode) {
+            builder.lockMode(mode);
+            return this;
+        }
+
+        /**
+         * Requests an exclusive row lock ({@code FOR UPDATE}) on matching records.
+         *
+         * @return this builder
+         */
+        public Builder<R> forUpdate() {
+            builder.forUpdate();
             return this;
         }
 

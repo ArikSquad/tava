@@ -244,6 +244,31 @@ public interface JdbcProfile {
     }
 
     /**
+     * Builds the dialect-specific row-locking clause appended to {@code SELECT} queries.
+     *
+     * @param mode requested row-locking mode
+     * @return SQL fragment (with leading space) or empty string for {@link eu.mikart.tava.query.Query.LockMode#NONE}
+     */
+    default @NotNull String lockClause(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+        return switch (mode) {
+            case NONE -> "";
+            case FOR_UPDATE -> " FOR UPDATE";
+            case FOR_SHARE -> " FOR SHARE";
+        };
+    }
+
+    /**
+     * Builds a dialect-specific table-level lock hint placed after the table name in {@code FROM} (for example,
+     * SQL Server {@code WITH (UPDLOCK, ROWLOCK)}).
+     *
+     * @param mode requested row-locking mode
+     * @return SQL fragment (with leading space) or empty string when not used by this dialect
+     */
+    default @NotNull String tableLockHint(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+        return "";
+    }
+
+    /**
      * Returns a fallback ordering for dialects that require ordering when applying pagination.
      *
      * @return ordering SQL fragment, or an empty string when no fallback is needed
