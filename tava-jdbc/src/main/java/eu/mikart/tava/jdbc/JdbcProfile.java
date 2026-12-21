@@ -2,6 +2,7 @@ package eu.mikart.tava.jdbc;
 
 import eu.mikart.tava.capability.Capabilities;
 import eu.mikart.tava.query.Mutation;
+import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.Sort;
 import eu.mikart.tava.schema.EntityDefinition;
 import eu.mikart.tava.schema.FieldDefinition;
@@ -249,7 +250,7 @@ public interface JdbcProfile {
      * @param mode requested row-locking mode
      * @return SQL fragment (with leading space) or empty string for {@link eu.mikart.tava.query.Query.LockMode#NONE}
      */
-    default @NotNull String lockClause(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+    default @NotNull String lockClause(@NotNull Query.LockMode mode) {
         return switch (mode) {
             case NONE -> "";
             case FOR_UPDATE -> " FOR UPDATE";
@@ -264,7 +265,7 @@ public interface JdbcProfile {
      * @param mode requested row-locking mode
      * @return SQL fragment (with leading space) or empty string when not used by this dialect
      */
-    default @NotNull String tableLockHint(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+    default @NotNull String tableLockHint(@NotNull Query.LockMode mode) {
         return "";
     }
 

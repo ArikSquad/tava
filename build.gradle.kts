@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "eu.mikart.tava"
-version = "1.4.1"
+version = "1.4.2"
 
 allprojects {
     group = rootProject.group

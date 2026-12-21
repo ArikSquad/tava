@@ -3,6 +3,7 @@ package eu.mikart.tava.sqlserver;
 import eu.mikart.tava.jdbc.JdbcAdapter;
 import eu.mikart.tava.jdbc.StandardJdbcProfile;
 import eu.mikart.tava.query.Mutation;
+import eu.mikart.tava.query.Query;
 import eu.mikart.tava.schema.FieldDefinition;
 import eu.mikart.tava.schema.GeneratedValue;
 import java.util.List;
@@ -121,12 +122,12 @@ public final class SqlServer {
         }
 
         @Override
-        public @NotNull String lockClause(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+        public @NotNull String lockClause(@NotNull Query.LockMode mode) {
             return "";
         }
 
         @Override
-        public @NotNull String tableLockHint(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+        public @NotNull String tableLockHint(@NotNull Query.LockMode mode) {
             return switch (mode) {
                 case NONE -> "";
                 case FOR_UPDATE -> " WITH (UPDLOCK, ROWLOCK)";

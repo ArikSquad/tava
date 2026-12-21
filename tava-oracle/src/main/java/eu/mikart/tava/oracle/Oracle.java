@@ -3,6 +3,7 @@ package eu.mikart.tava.oracle;
 import eu.mikart.tava.jdbc.JdbcAdapter;
 import eu.mikart.tava.jdbc.JdbcProfile;
 import eu.mikart.tava.jdbc.StandardJdbcProfile;
+import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.Sort;
 import eu.mikart.tava.schema.FieldDefinition;
 import eu.mikart.tava.schema.GeneratedValue;
@@ -131,8 +132,8 @@ public final class Oracle {
         }
 
         @Override
-        public @NotNull String lockClause(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
-            return mode == eu.mikart.tava.query.Query.LockMode.FOR_UPDATE ? " FOR UPDATE" : "";
+        public @NotNull String lockClause(@NotNull Query.LockMode mode) {
+            return mode == Query.LockMode.FOR_UPDATE ? " FOR UPDATE" : "";
         }
     }
 }

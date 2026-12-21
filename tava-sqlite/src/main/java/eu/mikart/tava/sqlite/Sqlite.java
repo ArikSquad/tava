@@ -6,6 +6,7 @@ import eu.mikart.tava.jdbc.JdbcAdapter;
 import eu.mikart.tava.jdbc.JdbcProfile;
 import eu.mikart.tava.jdbc.StandardJdbcProfile;
 import eu.mikart.tava.query.Mutation;
+import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.Sort;
 import eu.mikart.tava.schema.EntityDefinition;
 import eu.mikart.tava.schema.FieldDefinition;
@@ -361,7 +362,7 @@ public final class Sqlite {
         }
 
         @Override
-        public @NotNull String lockClause(@NotNull eu.mikart.tava.query.Query.LockMode mode) {
+        public @NotNull String lockClause(@NotNull Query.LockMode mode) {
             // SQLite does not support FOR UPDATE / FOR SHARE; write locking is transaction-scoped.
             return "";
         }
