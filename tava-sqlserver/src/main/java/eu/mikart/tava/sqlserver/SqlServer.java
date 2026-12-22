@@ -105,6 +105,11 @@ public final class SqlServer {
         }
 
         @Override
+        public @NotNull String dropIndex(@NotNull String entity, @NotNull String index) {
+            return "DROP INDEX " + quote(index) + " ON " + quote(entity);
+        }
+
+        @Override
         public @Nullable MutationExpression expressionMutation(
                 @NotNull String quotedTable, @NotNull String quotedField, @NotNull Mutation.Operation operation) {
             String qualified = quotedTable + "." + quotedField;

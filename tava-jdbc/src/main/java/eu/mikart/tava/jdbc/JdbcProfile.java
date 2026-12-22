@@ -6,13 +6,18 @@ import eu.mikart.tava.query.Query;
 import eu.mikart.tava.query.Sort;
 import eu.mikart.tava.schema.EntityDefinition;
 import eu.mikart.tava.schema.FieldDefinition;
+import eu.mikart.tava.schema.IndexDefinition;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.Range;
@@ -192,6 +197,38 @@ public interface JdbcProfile {
     }
 
     /**
+     * Builds SQL to drop an index.
+     *
+     * @param entity entity containing the index
+     * @param index index name
+     * @return SQL statement
+     */
+    default @NotNull String dropIndex(@NotNull String entity, @NotNull String index) {
+        return "DROP INDEX " + quote(index);
+    }
+
+    /**
+     * Builds SQL to drop a field (column) from an entity.
+     *
+     * @param entity entity containing the field
+     * @param field field name
+     * @return SQL statement
+     */
+    default @NotNull String dropField(@NotNull String entity, @NotNull String field) {
+        return "ALTER TABLE " + quote(entity) + " DROP COLUMN " + quote(field);
+    }
+
+    /**
+     * Builds SQL to drop an entity (table).
+     *
+     * @param entity entity name
+     * @return SQL statement
+     */
+    default @NotNull String dropEntity(@NotNull String entity) {
+        return "DROP TABLE " + quote(entity);
+    }
+
+    /**
      * Reports whether a failed write is safe for the adapter to retry.
      *
      * @param failure database failure to classify
@@ -229,6 +266,46 @@ public interface JdbcProfile {
             }
         }
         return List.copyOf(columns);
+    }
+
+    /**
+     * Reads full ordered index definitions for one table, including expression keys, sort direction, and collation
+     * where supported by the dialect.
+     *
+     * <p>The default implementation delegates to {@link #indexColumns(Connection, String, String, String)}.
+     *
+     * @param connection JDBC connection used to read metadata
+     * @param catalog database catalog, if available
+     * @param schema database schema, if available
+     * @param table table name
+     * @return inspected index definitions
+     * @throws SQLException if metadata cannot be read
+     */
+    default @NotNull List<IndexDefinition> indexes(
+            @NotNull Connection connection, @Nullable String catalog, @Nullable String schema, @NotNull String table)
+            throws SQLException {
+        Map<String, SortedMap<Integer, String>> indexFields = new TreeMap<>();
+        Map<String, Boolean> uniqueIndexes = new HashMap<>();
+        for (IndexColumn index : indexColumns(connection, catalog, schema, table)) {
+            indexFields
+                    .computeIfAbsent(index.index(), ignored -> new TreeMap<>())
+                    .put(index.position(), index.column());
+            uniqueIndexes.put(index.index(), index.unique());
+        }
+        List<IndexDefinition> result = new ArrayList<>(indexFields.size());
+        indexFields.forEach((name, columns) -> result.add(
+                new IndexDefinition(name, List.copyOf(columns.values()), uniqueIndexes.get(name), Map.of())));
+        return List.copyOf(result);
+    }
+
+    /**
+     * Returns the dialect's implicit default index key collation (for example {@code "BINARY"} in SQLite), or
+     * {@code null} when unspecified collations are not reported as an explicit name.
+     *
+     * @return default index collation name, or {@code null}
+     */
+    default @Nullable String defaultIndexCollation() {
+        return null;
     }
 
     /**

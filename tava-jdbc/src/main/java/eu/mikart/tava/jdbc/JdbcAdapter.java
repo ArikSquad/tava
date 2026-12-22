@@ -53,6 +53,7 @@ import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1614,22 +1615,15 @@ public final class JdbcAdapter implements Adapter {
                         try (ResultSet keys = meta.getPrimaryKeys(catalog, namespace, table)) {
                             while (keys.next()) identities.add(keys.getString("COLUMN_NAME"));
                         }
-                        Map<String, SortedMap<Integer, String>> indexFields = new TreeMap<>();
-                        Map<String, Boolean> uniqueIndexes = new HashMap<>();
-                        for (JdbcProfile.IndexColumn index : profile.indexColumns(c, catalog, namespace, table)) {
-                            indexFields
-                                    .computeIfAbsent(index.index(), ignored -> new TreeMap<>())
-                                    .put(index.position(), index.column());
-                            uniqueIndexes.put(index.index(), index.unique());
-                        }
-                        List<IndexDefinition> indexes = new ArrayList<>();
+                        List<IndexDefinition> indexes = profile.indexes(c, catalog, namespace, table);
                         Set<String> uniqueFields = new HashSet<>();
-                        indexFields.forEach((name, columns) -> {
-                            List<String> names = List.copyOf(columns.values());
-                            boolean unique = uniqueIndexes.get(name);
-                            indexes.add(new IndexDefinition(name, names, unique, Map.of()));
-                            if (unique && names.size() == 1) uniqueFields.add(names.getFirst());
-                        });
+                        for (IndexDefinition index : indexes) {
+                            if (index.unique()
+                                    && index.fields().size() == 1
+                                    && index.expression(index.fields().getFirst()) == null) {
+                                uniqueFields.add(index.fields().getFirst());
+                            }
+                        }
                         List<FieldDefinition> fields = new ArrayList<>();
                         String escape = meta.getSearchStringEscape();
                         String tablePattern = table.replace(escape, escape + escape)
@@ -1682,13 +1676,18 @@ public final class JdbcAdapter implements Adapter {
             Schema actual = inspect();
             SchemaPlan additive = plan(desired);
             List<SchemaChange> changes = new ArrayList<>(additive.changes());
+            List<String> dropIndexes = new ArrayList<>();
+            List<String> dropFields = new ArrayList<>();
+            List<String> dropEntities = new ArrayList<>();
             for (EntityDefinition current : actual.entities()) {
                 EntityDefinition target = desired.entities().stream()
                         .filter(value -> value.name().equalsIgnoreCase(current.name()))
                         .findFirst()
                         .orElse(null);
                 if (target == null) {
-                    changes.add(new SchemaChange("Remove entity " + current.name(), ChangeRisk.UNSUPPORTED, null));
+                    String statement = profile.dropEntity(current.name());
+                    dropEntities.add(statement);
+                    changes.add(new SchemaChange("Remove entity " + current.name(), ChangeRisk.DESTRUCTIVE, statement));
                     continue;
                 }
                 for (FieldDefinition field : current.fields()) {
@@ -1696,19 +1695,25 @@ public final class JdbcAdapter implements Adapter {
                             .filter(value -> value.name().equalsIgnoreCase(field.name()))
                             .findFirst()
                             .orElse(null);
-                    if (wanted == null)
+                    if (wanted == null) {
+                        String statement = profile.dropField(current.name(), field.name());
+                        dropFields.add(statement);
                         changes.add(new SchemaChange(
-                                "Remove field " + current.name() + "." + field.name(), ChangeRisk.UNSUPPORTED, null));
-                    else if (field.unique() && !field.identity() && !wanted.unique())
+                                "Remove field " + current.name() + "." + field.name(),
+                                ChangeRisk.DESTRUCTIVE,
+                                statement));
+                    } else if (field.unique() && !field.identity() && !wanted.unique()) {
                         changes.add(new SchemaChange(
                                 "Remove uniqueness of " + current.name() + "." + field.name(),
                                 ChangeRisk.UNSUPPORTED,
                                 null));
+                    }
                 }
                 for (IndexDefinition index : current.indexes()) {
                     boolean declared = target.indexes().stream()
                             .anyMatch(value -> value.name().equalsIgnoreCase(index.name()));
                     boolean identity = index.unique()
+                            && index.fields().stream().allMatch(field -> index.expression(field) == null)
                             && new HashSet<>(index.fields())
                                     .equals(current.fields().stream()
                                             .filter(FieldDefinition::identity)
@@ -1716,19 +1721,29 @@ public final class JdbcAdapter implements Adapter {
                                             .collect(Collectors.toSet()));
                     boolean uniqueField = index.unique()
                             && index.fields().size() == 1
+                            && index.expression(index.fields().getFirst()) == null
                             && target.fields().stream()
                                     .anyMatch(value -> value.name()
                                                     .equalsIgnoreCase(
                                                             index.fields().getFirst())
                                             && value.unique());
-                    if (!declared && !identity && !uniqueField)
-                        changes.add(new SchemaChange("Remove index " + index.name(), ChangeRisk.UNSUPPORTED, null));
+                    if (!declared && !identity && !uniqueField) {
+                        String statement = profile.dropIndex(current.name(), index.name());
+                        dropIndexes.add(statement);
+                        changes.add(
+                                new SchemaChange("Remove index " + index.name(), ChangeRisk.DESTRUCTIVE, statement));
+                    }
                 }
             }
+            List<String> dropStatements = new ArrayList<>(dropIndexes.size() + dropFields.size() + dropEntities.size());
+            dropStatements.addAll(dropIndexes);
+            dropStatements.addAll(dropFields);
+            dropStatements.addAll(dropEntities);
             return new SchemaPlan(changes, () -> {
                 if (!actual.equals(inspect()))
                     throw new TavaException.Schema("Schema changed after planning; create a new plan");
                 additive.apply(new ApplyOptions(true, true));
+                execute(dropStatements);
             });
         }
 
@@ -1789,7 +1804,9 @@ public final class JdbcAdapter implements Adapter {
                                         .map(index -> new IndexDefinition(
                                                 index.name(),
                                                 index.fields().stream()
-                                                        .map(name -> fieldRenames.getOrDefault(name, name))
+                                                        .map(name -> index.expression(name) != null
+                                                                ? name
+                                                                : fieldRenames.getOrDefault(name, name))
                                                         .toList(),
                                                 index.unique(),
                                                 index.settings()))
@@ -1859,9 +1876,10 @@ public final class JdbcAdapter implements Adapter {
                             String statement =
                                     "ALTER TABLE " + profile.quote(entity.name()) + " ADD " + fieldSql(entity, field);
                             statements.add(statement);
-                            ChangeRisk risk = field.nullable() || field.generated() == GeneratedValue.NOW
-                                    ? ChangeRisk.SAFE
-                                    : ChangeRisk.UNSUPPORTED;
+                            boolean hasDefault = field.generated() == GeneratedValue.NOW
+                                    || (field.defaultExpression() != null
+                                            && !field.defaultExpression().isBlank());
+                            ChangeRisk risk = field.nullable() || hasDefault ? ChangeRisk.SAFE : ChangeRisk.UNSUPPORTED;
                             changes.add(new SchemaChange(
                                     "Add field " + entity.name() + "." + field.name(), risk, statement));
                         }
@@ -1875,15 +1893,16 @@ public final class JdbcAdapter implements Adapter {
                             String statement = createIndex(entity.name(), index);
                             statements.add(statement);
                             changes.add(new SchemaChange("Create index " + index.name(), ChangeRisk.SAFE, statement));
-                        } else if (!previous.fields().stream()
-                                        .map(value -> value.toLowerCase(Locale.ROOT))
-                                        .toList()
-                                        .equals(index.fields().stream()
-                                                .map(value -> value.toLowerCase(Locale.ROOT))
-                                                .toList())
-                                || previous.unique() != index.unique()) {
-                            changes.add(
-                                    new SchemaChange("Replace index " + index.name(), ChangeRisk.UNSUPPORTED, null));
+                        } else {
+                            SchemaChange diff = compareIndexes(entity.name(), previous, index);
+                            if (diff != null) {
+                                changes.add(diff);
+                                if (diff.nativeChange() instanceof List<?> replaceStatements) {
+                                    for (Object stmt : replaceStatements) {
+                                        if (stmt instanceof String sql) statements.add(sql);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1896,11 +1915,136 @@ public final class JdbcAdapter implements Adapter {
         }
     }
 
+    private @Nullable SchemaChange compareIndexes(String entityName, IndexDefinition actual, IndexDefinition desired) {
+        List<String> mismatches = new ArrayList<>();
+        List<String> unverified = new ArrayList<>();
+
+        Object indexUnverified = actual.settings().get(IndexExpressions.UNVERIFIED_INDEX_KEY);
+        if (indexUnverified != null && !indexUnverified.toString().isBlank()) {
+            unverified.add(indexUnverified + " could not be verified");
+        }
+
+        if (actual.unique() != desired.unique()) {
+            mismatches.add("uniqueness (expected "
+                    + (desired.unique() ? "unique" : "non-unique")
+                    + ", found "
+                    + (actual.unique() ? "unique" : "non-unique")
+                    + ")");
+        }
+
+        List<String> actualFields = actual.fields();
+        List<String> desiredFields = desired.fields();
+        if (actualFields.size() != desiredFields.size()) {
+            mismatches.add("key count (expected " + desiredFields.size() + ", found " + actualFields.size() + ")");
+        }
+
+        boolean supportsIndexCollation = !profile.indexCollationClause("BINARY").isEmpty();
+        String defaultCollation = profile.defaultIndexCollation();
+
+        int shared = Math.min(actualFields.size(), desiredFields.size());
+        for (int i = 0; i < shared; i++) {
+            int position = i + 1;
+            String actualField = actualFields.get(i);
+            String desiredField = desiredFields.get(i);
+
+            Object keyUnverifiedObj = actual.settings().get(IndexExpressions.UNVERIFIED_PREFIX + actualField);
+            Set<String> keyUnverified = keyUnverifiedObj == null
+                    ? Set.of()
+                    : Arrays.stream(keyUnverifiedObj.toString().split(","))
+                            .map(String::trim)
+                            .filter(s -> !s.isEmpty())
+                            .collect(Collectors.toSet());
+
+            if (keyUnverified.contains("expression")) {
+                unverified.add("position " + position + " expression could not be verified");
+            } else {
+                String actualExpr = actual.expression(actualField);
+                String desiredExpr = desired.expression(desiredField);
+                if (desiredExpr != null && actualExpr != null) {
+                    if (!IndexExpressions.normalize(desiredExpr).equals(IndexExpressions.normalize(actualExpr))) {
+                        mismatches.add("position " + position + " expression (expected " + desiredExpr + ", found "
+                                + actualExpr + ")");
+                    }
+                } else if (desiredExpr != null) {
+                    mismatches.add("position " + position + " (expected expression " + desiredExpr + ", found column "
+                            + actualField + ")");
+                } else if (actualExpr != null) {
+                    mismatches.add("position " + position + " (expected column " + desiredField + ", found expression "
+                            + actualExpr + ")");
+                } else if (!desiredField.equalsIgnoreCase(actualField)) {
+                    mismatches.add("position " + position + " column (expected " + desiredField + ", found "
+                            + actualField + ")");
+                }
+            }
+
+            if (keyUnverified.contains("direction")) {
+                unverified.add("position " + position + " direction could not be verified");
+            } else {
+                Sort.Direction actualDir = actual.direction(actualField);
+                Sort.Direction desiredDir = desired.direction(desiredField);
+                if (actualDir != desiredDir) {
+                    mismatches.add("position " + position + " direction (expected " + desiredDir + ", found "
+                            + actualDir + ")");
+                }
+            }
+
+            if (keyUnverified.contains("collation")) {
+                unverified.add("position " + position + " collation could not be verified");
+            } else {
+                String actualCollation = actual.collation(actualField);
+                String desiredCollation = desired.collation(desiredField);
+                if (desiredCollation != null && actualCollation == null) {
+                    if (supportsIndexCollation) {
+                        mismatches.add("position " + position + " collation (expected " + desiredCollation
+                                + ", found default)");
+                    } else {
+                        unverified.add("position " + position + " collation could not be verified");
+                    }
+                } else if (desiredCollation != null && !desiredCollation.equalsIgnoreCase(actualCollation)) {
+                    mismatches.add("position " + position + " collation (expected " + desiredCollation + ", found "
+                            + actualCollation + ")");
+                } else if (desiredCollation == null
+                        && actualCollation != null
+                        && (defaultCollation == null || !defaultCollation.equalsIgnoreCase(actualCollation))) {
+                    mismatches.add(
+                            "position " + position + " collation (expected default, found " + actualCollation + ")");
+                }
+            }
+        }
+
+        if (mismatches.isEmpty() && unverified.isEmpty()) return null;
+        if (mismatches.isEmpty()) {
+            return new SchemaChange(
+                    "Cannot verify index " + desired.name() + ": " + String.join("; ", unverified),
+                    ChangeRisk.UNSUPPORTED,
+                    null);
+        }
+        List<String> details = new ArrayList<>(mismatches);
+        details.addAll(unverified);
+        if (unverified.isEmpty()) {
+            List<String> replaceSql =
+                    List.of(profile.dropIndex(entityName, desired.name()), createIndex(entityName, desired));
+            return new SchemaChange(
+                    "Replace index " + desired.name() + ": " + String.join("; ", details),
+                    ChangeRisk.DESTRUCTIVE,
+                    replaceSql);
+        }
+        return new SchemaChange(
+                "Replace index " + desired.name() + ": " + String.join("; ", details), ChangeRisk.UNSUPPORTED, null);
+    }
+
     private boolean compatibleType(FieldDefinition desired, FieldDefinition actual) {
         String expected = nativeType(desired);
         if (expected == null) expected = profile.type(desired);
         String found = Objects.toString(actual.settings().get(profile.name() + ".type"), "");
-        if (!normalizeType(expected).equals(normalizeType(found))) return false;
+        String normalizedExpected = normalizeType(expected);
+        String normalizedFound = normalizeType(found);
+        boolean mysqlBoolean = (profile.name().equals("mysql") || profile.name().equals("mariadb"))
+                && normalizedExpected.equals("BOOLEAN")
+                && normalizedFound.equals("TINYINT")
+                && actual.settings().get("jdbc.size") instanceof Number size
+                && size.intValue() == 1;
+        if (!normalizedExpected.equals(normalizedFound) && !mysqlBoolean) return false;
         Matcher dimensions = Pattern.compile("\\((\\d+)(?:\\s*,\\s*(\\d+))?\\)").matcher(expected);
         if (!profile.name().equals("sqlite") && dimensions.find()) {
             if (Integer.parseInt(dimensions.group(1))
@@ -1963,6 +2107,7 @@ public final class JdbcAdapter implements Adapter {
             for (IndexDefinition index : entity.indexes()) {
                 for (String field : index.fields()) {
                     validateToken(index.collation(field), "index collation", entity.name(), index.name());
+                    validateSqlFragment(index.expression(field), "index expression", entity.name(), index.name());
                 }
             }
             for (CheckDefinition check : entity.checks()) {

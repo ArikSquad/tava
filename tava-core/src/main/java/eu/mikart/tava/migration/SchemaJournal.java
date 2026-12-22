@@ -12,6 +12,7 @@ import eu.mikart.tava.schema.FieldType;
 import eu.mikart.tava.schema.GeneratedValue;
 import eu.mikart.tava.schema.LogicalType;
 import eu.mikart.tava.schema.Schema;
+import eu.mikart.tava.schema.plan.SchemaChange;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
@@ -214,8 +215,10 @@ final class SchemaJournal {
     }
 
     private void verify(Schema target, Schema source) {
-        if (!database.plan(target).changes().isEmpty())
-            throw new IllegalStateException("Actions did not establish the target schema");
+        var remaining = database.plan(target).changes();
+        if (!remaining.isEmpty())
+            throw new IllegalStateException("Actions did not establish the target schema: "
+                    + remaining.stream().map(SchemaChange::description).toList());
         Schema actual = database.schema().inspect();
         for (var previous : source.entities()) {
             var wanted = target.entities().stream()
