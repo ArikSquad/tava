@@ -20,7 +20,13 @@ public final class IndexExpressions {
     /** Per-field setting key prefix listing parts of an inspected index key that could not be verified. */
     public static final String UNVERIFIED_PREFIX = "inspection.unverified.";
 
-    /** Parsed key entry extracted from a {@code CREATE INDEX} SQL statement. */
+    /**
+     * Parsed key entry extracted from a {@code CREATE INDEX} SQL statement.
+     *
+     * @param expression raw key expression SQL text
+     * @param collation explicit key collation name, or {@code null} if unspecified
+     * @param direction sort direction for the key
+     */
     public record ParsedKey(
             @NotNull String expression,
             @Nullable String collation,
